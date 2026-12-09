@@ -31,6 +31,12 @@ pub fn declare_channel_params(effect: &str, pairs: Vec<(String, String)>) {
     }
 }
 
+/// Whether effect `effect` has channel parameters ([`declare_channel_params`]): only then can
+/// [`channel_reads`] find anything, so callers can skip evaluating its parameters.
+pub fn declares_channels(effect: &str) -> bool {
+    DECLARED.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| m.contains_key(effect))
+}
+
 /// What effect `effect` with parameter values `params` reads through its channel parameters
 /// ([`declare_channel_params`]): (chosen layer id, OpenEXR layer name) pairs, once each. A
 /// channel parameter without a name or whose layer parameter has no layer reads nothing.

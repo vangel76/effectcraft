@@ -293,6 +293,9 @@ pub(crate) fn channel_read_files(project: &effectcraft_project::Project) -> Vec<
         for l in c.layers.iter().filter(|l| l.switches.effects) {
             for g in l.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
                 let GroupKind::Effect { effect } = &g.kind else { continue };
+                if !effectcraft_effects::layer_channel::declares_channels(effect) {
+                    continue;
+                }
                 let params = effectcraft_effects::flatten_params(g, &mut |p| p.value.clone());
                 for (lid, group) in effectcraft_effects::layer_channel::channel_reads(effect, &params) {
                     let Some(other) = c.layer(LayerId(lid)) else { continue };
