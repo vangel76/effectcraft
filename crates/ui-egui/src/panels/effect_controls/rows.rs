@@ -893,26 +893,25 @@ pub(super) fn group_rows(
     // A plug-in effect's buttons are no properties: they come from its manifest, each drawn
     // before the parameter that follows it there.
     let plugin_root = depth == 0 && fx.path.is_empty();
-    let mut buttons = if plugin_root { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
+    let buttons = if plugin_root { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
     // A plug-in effect's manifest `group` paths fold its parameters into twirl-down sections:
     // only how they are drawn (their properties stay where they are).
     let mut sections = if plugin_root { Sections::of(fx.effect, fx.root.uid, rect, depth) } else { None };
-    for c in &g.children {
-        if let Node::Prop(pr) = c {
-            let before: Vec<PluginButton> = buttons.iter().filter(|b| b.next.as_deref() == Some(pr.match_id.as_str())).cloned().collect();
-            buttons.retain(|b| b.next.as_deref() != Some(pr.match_id.as_str()));
-            for b in &before {
-                let shown = sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &b.id, y));
-                if shown {
+    for item in draw_order(&g.children, buttons) {
+        let c = match item {
+            Drawn::Button(b) => {
+                if sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &b.id, y)) {
                     let at = depth + sections.as_ref().map_or(0, Sections::level);
-                    button_row(app, ui, layer.id.0, &PluginButton { level: at, ..b.clone() }, rect, y, actions);
+                    button_row(app, ui, layer.id.0, &PluginButton { level: at, ..b }, rect, y, actions);
                 }
+                continue;
             }
-        }
+            Drawn::Node(c) => c,
+        };
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
             Node::Prop(pr) => {
-                if matches!(pr.ui, ParamUi::Hidden) || pr.three_d_only && !layer.is_3d() || !fx.shown(layer, ectx, &pr.match_id) {
+                if !prop_drawn(layer, pr, fx.shown(layer, ectx, &pr.match_id)) {
                     continue;
                 }
                 if !sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &pr.match_id, y)) {
@@ -979,13 +978,36 @@ pub(super) fn group_rows(
             }
         }
     }
-    // The buttons after the last parameter (or before one this instance doesn't have).
-    for b in &buttons {
-        if sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &b.id, y)) {
-            let at = depth + sections.as_ref().map_or(0, Sections::level);
-            button_row(app, ui, layer.id.0, &PluginButton { level: at, ..b.clone() }, rect, y, actions);
+}
+
+/// One thing a group's rows draw, in order: a property or group of the instance, or a plug-in
+/// button ([`PluginButton`]).
+enum Drawn<'a> {
+    Node(&'a Node),
+    Button(PluginButton),
+}
+
+/// The order a group's rows draw `children` (the instance's, in its order) and a plug-in
+/// effect's `buttons` in: each button before the property it comes before in the manifest
+/// (`next`), the others (last in the manifest, or before a parameter this instance doesn't have)
+/// after everything. [`group_rows`] and [`section_keys`] both walk it.
+fn draw_order(children: &[Node], mut buttons: Vec<PluginButton>) -> Vec<Drawn<'_>> {
+    let mut out = vec![];
+    for c in children {
+        if let Node::Prop(pr) = c {
+            let (before, rest): (Vec<PluginButton>, Vec<PluginButton>) = buttons.into_iter().partition(|b| b.next.as_deref() == Some(pr.match_id.as_str()));
+            out.extend(before.into_iter().map(Drawn::Button));
+            buttons = rest;
         }
+        out.push(Drawn::Node(c));
     }
+    out.extend(buttons.into_iter().map(Drawn::Button));
+    out
+}
+
+/// Whether property `pr` of `layer` gets a row (`shown`: the effect's conditional visibility).
+fn prop_drawn(layer: &Layer, pr: &Property, shown: bool) -> bool {
+    !matches!(pr.ui, ParamUi::Hidden) && !(pr.three_d_only && !layer.is_3d()) && shown
 }
 
 /// The twirl-down sections of a plug-in effect's parameters in Effect Controls: consecutive
@@ -1027,23 +1049,35 @@ impl Sections {
     /// manifest (a layer parameter's hidden companion) stays where it is. Whether the item is
     /// shown (no section around it is twirled closed).
     fn enter(&mut self, app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, id: &str, y: &mut f32) -> bool {
-        let Some(path) = self.groups.get(id).cloned() else { return self.closed_at.is_none() };
+        for (level, path, key) in self.step(id) {
+            if self.closed_at.is_some() {
+                continue;
+            }
+            let title = path.rsplit('/').next().unwrap_or(&path).to_string();
+            if !self.header(app, ui, p, (&title, key, level), y) {
+                self.closed_at = Some(level);
+            }
+        }
+        self.closed_at.is_none()
+    }
+
+    /// Move to the sections of manifest parameter `id` (see [`Sections::enter`]): the sections it
+    /// opens, as (level, path joined with `/`, twirl key). Nothing for an id the manifest doesn't
+    /// name.
+    fn step(&mut self, id: &str) -> Vec<(usize, String, u64)> {
+        let Some(path) = self.groups.get(id).cloned() else { return vec![] };
         let same = self.open.iter().zip(&path).take_while(|((a, _), b)| a == *b).count();
         self.open.truncate(same);
         if self.closed_at.is_some_and(|c| c >= same) {
             self.closed_at = None;
         }
+        let mut opened = vec![];
         for (i, title) in path.iter().enumerate().skip(same) {
             let key = section_key(self.effect, &path[..=i], id);
             self.open.push((title.clone(), key));
-            if self.closed_at.is_some() {
-                continue;
-            }
-            if !self.header(app, ui, p, (title, key, i), y) {
-                self.closed_at = Some(i);
-            }
+            opened.push((i, path[..=i].join("/"), key));
         }
-        self.closed_at.is_none()
+        opened
     }
 
     /// One section header row at `*y`: twirl and title. The twirl takes the keyboard focus
@@ -1075,32 +1109,42 @@ impl Sections {
     }
 }
 
-/// Twirl the parameter sections of plug-in effect instance `fx` on layer `layer` (active comp)
-/// open or closed as a button's answer asks (`sections`: group path → expanded, as
-/// `effect.pluginButton` returns them). Every section with that path is set: a path that comes
-/// back later in the manifest is a section of its own there. Sections are found in manifest
-/// order, as Effect Controls draws them.
-pub(super) fn apply_button_sections(app: &mut EffectcraftApp, layer: u64, fx: u64, sections: &serde_json::Value) {
-    let Some(states) = sections.as_object().filter(|o| !o.is_empty()) else { return };
-    let effect = {
-        let Some(comp) = app.session.active_comp() else { return };
-        let Some(g) = comp.layer(effectcraft_engine::project::LayerId(layer)).and_then(|l| l.props.find_group(fx)) else { return };
-        let GroupKind::Effect { effect } = &g.kind else { return };
-        effect.clone()
-    };
-    let Some(pl) = effectcraft_engine::effects::plugin::plugin(&effect) else { return };
-    // Each section as Sections::enter meets it: (its path, its twirl key).
-    let mut keys: Vec<(String, u64)> = vec![];
-    let mut open: Vec<String> = vec![];
-    for q in pl.manifest().params.iter().filter(|q| !matches!(q.kind, effectcraft_engine::effects::plugin::PluginParamKind::Hidden { .. })) {
-        let path = effectcraft_engine::effects::plugin::group_path(&q.group);
-        let same = open.iter().zip(&path).take_while(|(a, b)| a == b).count();
-        open.truncate(same);
-        for (i, seg) in path.iter().enumerate().skip(same) {
-            open.push(seg.clone());
-            keys.push((path[..=i].join("/"), section_key(fx, &path[..=i], &q.id)));
-        }
+/// Every parameter section of plug-in effect instance `root` (of plug-in `effect`) on `layer`,
+/// as Effect Controls draws them: (its path joined with `/`, its twirl key), in drawing order.
+/// The same walk as [`group_rows`] ([`draw_order`], [`prop_drawn`], [`Sections::step`]); the
+/// conditional visibility is read at the parameters' static values.
+fn section_keys(layer: &Layer, root: &PropGroup, effect: &str) -> Vec<(String, u64)> {
+    let Some(mut sections) = Sections::of(effect, root.uid, Rect::NOTHING, 0) else { return vec![] };
+    let mut out = vec![];
+    for item in draw_order(&root.children, plugin_buttons(effect, root.uid)) {
+        let id = match item {
+            Drawn::Button(b) => b.id,
+            Drawn::Node(Node::Prop(pr)) => {
+                let shown = effectcraft_engine::effects::catalog::param_shown(effect, &pr.match_id, &|id| root.get(id).map(|q| q.value.clone()));
+                if !prop_drawn(layer, pr, shown) {
+                    continue;
+                }
+                pr.match_id.clone()
+            }
+            Drawn::Node(Node::Group(_)) => continue,
+        };
+        out.extend(sections.step(&id).into_iter().map(|(_, path, key)| (path, key)));
     }
+    out
+}
+
+/// Twirl the parameter sections of plug-in effect instance `fx` (in the active comp) open or
+/// closed as a button's answer asks (`sections`: group path → expanded, as `effect.pluginButton`
+/// returns them), whoever pressed it (Effect Controls, the control channel, an agent). Every
+/// section with that path is set: a path that comes back later is a section of its own there.
+pub(crate) fn apply_button_sections(app: &mut EffectcraftApp, fx: u64, sections: &serde_json::Value) {
+    let Some(states) = sections.as_object().filter(|o| !o.is_empty()) else { return };
+    let keys = {
+        let Some(comp) = app.session.active_comp() else { return };
+        let Some((layer, g)) = comp.layers.iter().find_map(|l| l.props.find_group(fx).map(|g| (l, g))) else { return };
+        let GroupKind::Effect { effect } = &g.kind else { return };
+        section_keys(layer, g, effect)
+    };
     for (path, expanded) in states.iter().filter_map(|(k, v)| Some((k, v.as_bool()?))) {
         for (_, key) in keys.iter().filter(|(p, _)| p == path) {
             if expanded {
