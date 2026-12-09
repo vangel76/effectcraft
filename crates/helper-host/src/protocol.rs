@@ -251,6 +251,11 @@ pub const FEATURE_PARAM_CHANGED: &str = "param_changed";
 /// [`Reply::LayerMasks`]).
 pub const FEATURE_MASKS: &str = "masks";
 
+/// The `hello` feature of helpers that never write into the images EffectCraft gives them in
+/// answer to callbacks: a question asked again within one render is then answered with the image
+/// already in the exchange file instead of a fresh copy.
+pub const FEATURE_REUSE_IMAGES: &str = "reuse_images";
+
 /// The `hello` feature of an EffectCraft that sends [`Request::Button`] for manifest parameters
 /// of type `button`.
 pub const FEATURE_BUTTON: &str = "button";

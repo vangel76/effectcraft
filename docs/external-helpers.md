@@ -90,8 +90,9 @@ happens when producing the answer needs an effect of the same helper: for exampl
 asking for the previous frame of a layer that also has a retime effect from the same helper.
 The helper must serve it completely (with its own callbacks, nested up to 16 deep) and then
 keep waiting. Images for callbacks are placed after the frame in the exchange file and freed
-when the render ends. They are read-only for the helper: the same question asked again in one
-render (same callback, parameter and time) is answered with the same image ref, not a new copy.
+when the render ends. A helper that announces `reuse_images` promises never to write into these
+images; it then gets the same image ref when it asks the same question again in one render (same
+callback, parameter and time) instead of a new copy. Other helpers get a fresh copy each time.
 
 ### Extensions
 
@@ -109,6 +110,7 @@ effects without them. Helpers that don't read the field are unaffected (they ign
 | Feature | Announced by | What it adds |
 |---|---|---|
 | `param_changed` | helper | [Parameter changes](#parameter-changes): `notify_params` in `describe` / `load`, the `param_changed` request and the `set_params` reply. |
+| `reuse_images` | helper | Callback images are never written to by the helper, so a repeated question within one render is answered with the image already in the exchange file. |
 | `masks` | helper | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
 | `button` | EffectCraft | [Buttons](#buttons): the manifest parameter type `button`, the `button` request, its `set_params` / `done` reply. |
 | `layer_channel` | EffectCraft | [Footage channels](#footage-channels): the manifest parameter type `channel` and the `layer_channel` callback. |
