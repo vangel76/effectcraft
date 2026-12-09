@@ -100,7 +100,8 @@ fn a_button_answer_keys_animated_parameters_in_one_undo_step() {
     let (mut s, l, fx) = setup("org.test.button.keys");
     let amount = group(&s, l, fx).get("amount").unwrap().uid;
     s.execute("prop.addKey", json!({"layer": l, "prop": amount, "time": 0.0, "timeBase": "comp", "value": 20.0})).unwrap();
-    s.execute("time.set", json!({"time": 2.0})).unwrap();
+    s.execute("prop.addKey", json!({"layer": l, "prop": amount, "time": 4.0, "timeBase": "comp", "value": 60.0})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
     let changes_before = p.changes.load(Ordering::SeqCst);
     let undo_before = s.history.undo.len();
     let r = press(&mut s, l, fx).unwrap();
@@ -111,13 +112,16 @@ fn a_button_answer_keys_animated_parameters_in_one_undo_step() {
     // The plug-in was asked at the current layer time with the values a render gets there (the
     // button takes no slot: gain follows amount).
     let asked = p.presses.lock().unwrap().last().cloned().unwrap();
-    assert!((asked.time - 2.0).abs() < 1e-9, "{}", asked.time);
-    assert_eq!(asked.flat, vec![20.0, 1.0, 0.0, 0.0]);
+    assert!((asked.time - 1.0).abs() < 1e-9, "{}", asked.time);
+    // (between the keys: neither key's value, the value at the current time)
+    assert_eq!(asked.flat.len(), 4);
+    assert!(asked.flat[0] > 20.0 && asked.flat[0] < 60.0, "{:?}", asked.flat);
+    assert_eq!(asked.flat[1..], [1.0, 0.0, 0.0]);
     assert_eq!(asked.texts, vec!["x".to_string()]);
     let g = group(&s, l, fx);
     let pr = g.get("amount").unwrap();
-    assert_eq!(pr.keys.len(), 2, "a key at the current time: {:?}", pr.keys);
-    assert!(pr.keys.iter().any(|k| (k.time.seconds() - 2.0).abs() < 1e-9 && k.value == KV::Scalar(75.0)), "{:?}", pr.keys);
+    assert_eq!(pr.keys.len(), 3, "a key at the current time: {:?}", pr.keys);
+    assert!(pr.keys.iter().any(|k| (k.time.seconds() - 1.0).abs() < 1e-9 && k.value == KV::Scalar(75.0)), "{:?}", pr.keys);
     assert_eq!(g.get("label").unwrap().value, KV::Str("from file".into()));
     assert_eq!((&g.get("on").unwrap().value, &g.get("mode").unwrap().value, &g.get("gain").unwrap().value), (&KV::Bool(true), &KV::Enum(1), &KV::Scalar(3.0)));
     assert_eq!(s.history.undo.len(), undo_before + 1, "one undo step");
@@ -125,10 +129,11 @@ fn a_button_answer_keys_animated_parameters_in_one_undo_step() {
     assert_eq!(p.changes.load(Ordering::SeqCst), changes_before, "the button's edit was reported back");
     assert!(s.undo());
     let g = group(&s, l, fx);
-    assert_eq!(g.get("amount").unwrap().keys.len(), 1);
+    assert_eq!(g.get("amount").unwrap().keys.len(), 2);
     assert_eq!(g.get("label").unwrap().value, KV::Str("x".into()));
+    assert_eq!((&g.get("on").unwrap().value, &g.get("mode").unwrap().value, &g.get("gain").unwrap().value), (&KV::Bool(false), &KV::Enum(0), &KV::Scalar(1.0)));
     // A change by the user is still reported afterwards.
-    s.execute("prop.set", json!({"layer": l, "prop": amount, "value": 30.0})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "prop": amount, "value": 35.0})).unwrap();
     assert_eq!(p.changes.load(Ordering::SeqCst), changes_before + 1);
 }
 

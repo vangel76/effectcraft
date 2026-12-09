@@ -77,7 +77,8 @@ enum Kind {
 }
 
 /// What [`Kind::Buttons`] answers a press of: `load`, its label set to what it was told (flat
-/// values and texts) with a message; `noop`, nothing to set; anything else, an error.
+/// values and texts) with a message; `noop`, nothing to set; `slow`, nothing after 3 s; anything
+/// else, an error.
 fn button_answer(press: &ButtonPress) -> Result<ButtonAnswer, String> {
     match press.param.as_str() {
         "load" => Ok(ButtonAnswer::SetParams {
@@ -85,6 +86,10 @@ fn button_answer(press: &ButtonPress) -> Result<ButtonAnswer, String> {
             message: Some("loaded".into()),
         }),
         "noop" => Ok(ButtonAnswer::Done),
+        "slow" => {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(ButtonAnswer::Done)
+        }
         _ => Err("the file has no header".into()),
     }
 }
@@ -485,7 +490,7 @@ impl Provider for ButtonProvider {
     fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
         let mut params = vec![amount()];
         if self.host.iter().any(|f| f == effectcraft_helper_host::protocol::FEATURE_BUTTON) {
-            params.extend([button("load"), button("noop"), button("fail")]);
+            params.extend([button("load"), button("noop"), button("fail"), button("slow")]);
         }
         params.push(PluginParam {
             id: "gain".into(),
@@ -603,7 +608,7 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
     let mut all = true;
     let Ok(dir) = pool_dir() else { return check("EC_FAKE_DIR", false, "not set") };
     effectcraft_helper_host::blocklist::set_state_dir(dir.join("state"));
-    effectcraft_helper_host::client::set_edit_timeout(Duration::from_millis(1500));
+    effectcraft_helper_host::client::set_button_timeout(Duration::from_millis(1500));
     let r = effectcraft_helper_host::scan_paths(std::slice::from_ref(&exe.to_path_buf()), false);
     let want = if mode == "rawbutton" { 1 } else { 2 };
     all &= check(&format!("{mode}: scan registers the helper's effects"), r["loaded"].as_array().map_or(0, Vec::len) == want, &r);
@@ -630,7 +635,7 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
     }
     let Some(fx) = plugin("org.test.button.load") else { return check("the button effect is registered", false, &r) };
     let buttons: Vec<String> = fx.manifest().params.iter().filter(|p| p.kind.is_button()).map(|p| p.id.clone()).collect();
-    all &= check("the helper saw `button` in EffectCraft's hello", buttons == ["load", "noop", "fail"], &buttons);
+    all &= check("the helper saw `button` in EffectCraft's hello", buttons == ["load", "noop", "fail", "slow"], &buttons);
     // The press carries the values a render would: the helper answers with what it was told.
     let r = fx.button(&press("load"));
     let want = ButtonAnswer::SetParams { values: serde_json::json!({"label": "[0.5, 2.0]|x|1.5"}), message: Some("loaded".into()) };
@@ -647,10 +652,33 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
     all &= check("layer_channel answers with the host's image", r == Ok([0.25, 0.5, 0.0, 1.0]), &r);
     let r = render_channel(&ChannelHost(None));
     all &= check("layer_channel answers null when there is none", r == Ok([-1.0; 4]), &r);
-    // A press starts a stopped helper, as a render does.
+    // A press that misses the button timeout fails and stops the helper, but is not charged:
+    // the effect isn't turned off however often it happens.
+    for _ in 0..effectcraft_helper_host::blocklist::CRASH_LIMIT {
+        let _ = render_pool("org.test.button.load", 1.0);
+        let t0 = Instant::now();
+        let r = fx.button(&press("slow"));
+        all &= check(
+            "a slow press times out",
+            r.as_ref().is_err_and(|e| e.contains("did not answer")) && t0.elapsed() < Duration::from_secs(3),
+            (&r, t0.elapsed()),
+        );
+    }
+    all &= check("slow presses are not charged", !effectcraft_helper_host::blocklist::is_blocked("org.test.button.load"), "");
+    // A press while the helper is stopped is refused at once and starts it in the background;
+    // the next press finds it running.
     effectcraft_helper_host::stop_all();
+    let t0 = Instant::now();
     let r = fx.button(&press("load"));
-    all &= check("a press starts a stopped helper", r.as_ref() == Ok(&want), &r);
+    all &= check("a press on a stopped helper is refused", r.as_ref().is_err_and(|e| e.contains("starting")) && t0.elapsed() < Duration::from_secs(1), &r);
+    // (pressed again until it has started, as the user would)
+    let up = Instant::now();
+    let mut r = fx.button(&press("load"));
+    while r.is_err() && up.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(100));
+        r = fx.button(&press("load"));
+    }
+    all &= check("and started it in the background", r.as_ref() == Ok(&want), &r);
     effectcraft_helper_host::stop_all();
     all
 }

@@ -392,9 +392,9 @@ pub trait PluginHost {
     /// The channel group chosen in channel parameter `param_id` ([`PluginParamKind::Channel`])
     /// of the footage the layer in its Layer parameter shows, at **layer time** `layer_time`:
     /// the source frame that layer's own picture shows then (its start, in point, time stretch,
-    /// time remapping and footage interpretation applied), none of its masks or effects, the
-    /// group's channels mapped into RGBA (1 channel → R, G, B; 2 → R, G with B = 0; 3 → R, G, B;
-    /// 4 → R, G, B, A; alpha 1 without a fourth), values as stored (linear, not premultiplied,
+    /// time remapping and footage interpretation applied; also outside its in and out points),
+    /// none of its masks or effects, the group's channels mapped into RGBA by name as
+    /// [`crate::AuxChannels::layer_image`] maps them, values as stored (linear, not premultiplied,
     /// not clamped), resampled into this frame's grid as [`PluginHost::layer_input`] places that
     /// layer (box filtered where the grid is coarser). `None` when no group or layer is chosen,
     /// the layer is not footage or its footage has no such group.
@@ -558,7 +558,7 @@ pub fn checked_values(m: &PluginManifest, raw: &serde_json::Value) -> Vec<(Strin
     let mut text_left = MAX_ANSWER_TEXT;
     for p in &m.params {
         let Some(j) = obj.get(&p.id) else { continue };
-        if let Some(v) = checked_value(m, p, j, &mut text_left) {
+        if let Some(v) = checked_value(m, p, j, &mut text_left, false) {
             out.push((p.id.clone(), v));
         }
     }
@@ -567,7 +567,9 @@ pub fn checked_values(m: &PluginManifest, raw: &serde_json::Value) -> Vec<(Strin
 
 /// [`checked_values`] all or nothing, for the answer to a button ([`EffectPlugin::button`]):
 /// every entry of `raw` must name a parameter of `m` that has a value (not a button) and carry a
-/// value [`checked_values`] would keep; otherwise the whole answer is refused with the reason.
+/// value [`checked_values`] would keep, more strictly: a checkbox takes `true` / `false` or exactly
+/// 0 / 1 and an integer slider a whole number (slider values are still clamped to the slider's
+/// range, as `prop.set` clamps them); otherwise the whole answer is refused with the reason.
 pub fn strict_values(m: &PluginManifest, raw: &serde_json::Value) -> Result<Vec<(String, serde_json::Value)>, String> {
     let obj = raw.as_object().ok_or("the values are not an object of parameter ids")?;
     let mut out = vec![];
@@ -577,15 +579,17 @@ pub fn strict_values(m: &PluginManifest, raw: &serde_json::Value) -> Result<Vec<
         if p.kind.is_button() {
             return Err(format!("`{id}` is a button: it has no value"));
         }
-        let v = checked_value(m, p, j, &mut text_left).ok_or_else(|| format!("the value of `{id}` does not fit a {} parameter", p.kind.type_name()))?;
+        let v = checked_value(m, p, j, &mut text_left, true).ok_or_else(|| format!("the value of `{id}` does not fit a {} parameter", p.kind.type_name()))?;
         out.push((id.clone(), v));
     }
     Ok(out)
 }
 
 /// One value of a plug-in's answer checked against its parameter `p` (see [`checked_values`]):
-/// `None` when it doesn't fit. `text_left` is what the answer may still set of strings.
-fn checked_value(m: &PluginManifest, p: &PluginParam, j: &serde_json::Value, text_left: &mut usize) -> Option<serde_json::Value> {
+/// `None` when it doesn't fit. `text_left` is what the answer may still set of strings. `strict`
+/// ([`strict_values`]): checkboxes take only a bool or exactly 0 / 1, integer sliders only whole
+/// numbers.
+fn checked_value(m: &PluginManifest, p: &PluginParam, j: &serde_json::Value, text_left: &mut usize, strict: bool) -> Option<serde_json::Value> {
     use serde_json::{Value as J, json};
     let num = |j: &J| j.as_f64().filter(|v| v.is_finite());
     let nums = |j: &J, n: &[usize]| -> Option<Vec<f64>> {
@@ -593,9 +597,9 @@ fn checked_value(m: &PluginManifest, p: &PluginParam, j: &serde_json::Value, tex
         a.iter().map(num).collect()
     };
     match &p.kind {
-        PluginParamKind::Slider { min, max, .. } => num(j).map(|v| json!(v.clamp(*min, *max))),
+        PluginParamKind::Slider { min, max, integer, .. } => num(j).filter(|v| !(strict && *integer && v.fract() != 0.0)).map(|v| json!(v.clamp(*min, *max))),
         PluginParamKind::Angle { .. } => num(j).map(|v| json!(v)),
-        PluginParamKind::Checkbox { .. } => j.as_bool().or_else(|| num(j).map(|v| v != 0.0)).map(|b| json!(b)),
+        PluginParamKind::Checkbox { .. } => j.as_bool().or_else(|| num(j).filter(|v| !strict || *v == 0.0 || *v == 1.0).map(|v| v != 0.0)).map(|b| json!(b)),
         PluginParamKind::Popup { options, .. } => num(j).filter(|v| v.fract() == 0.0 && *v >= 0.0 && *v < options.len() as f64).map(|v| json!(v as u64)),
         PluginParamKind::Point { .. } => nums(j, &[2]).map(|v| json!(v)),
         PluginParamKind::Point3 { .. } => nums(j, &[3]).map(|v| json!(v)),
@@ -1222,14 +1226,17 @@ mod button_tests {
         }
     }
 
-    /// Sliders `a` and `b` with button `go` between them, then text `t` and button `end`.
+    /// Sliders `a` and `b` with button `go` between them, text `t`, button `end`, checkbox `on`
+    /// and whole-number slider `n`.
     fn m(id: &str) -> PluginManifest {
         serde_json::from_value(json!({"api": 2, "id": id, "name": "Buttons", "category": "Test", "params": [
             {"id": "a", "name": "A", "type": "slider", "default": 1},
             {"id": "go", "name": "Go", "type": "button"},
             {"id": "b", "name": "B", "type": "slider", "default": 2},
             {"id": "t", "name": "T", "type": "text", "default": "x"},
-            {"id": "end", "name": "End", "type": "button"}
+            {"id": "end", "name": "End", "type": "button"},
+            {"id": "on", "name": "On", "type": "checkbox"},
+            {"id": "n", "name": "N", "type": "slider", "default": 1, "integer": true}
         ]}))
         .unwrap()
     }
@@ -1251,7 +1258,7 @@ mod button_tests {
         assert!(!param_values(&man, &params).contains_key("go"));
         let spec = register_plugin(Arc::new(Inert(man))).unwrap();
         assert!(spec.params.iter().all(|p| p.id != "go" && p.id != "end"));
-        assert_eq!(spec.params.len(), 3);
+        assert_eq!(spec.params.len(), 5);
     }
 
     #[test]
@@ -1283,9 +1290,17 @@ mod button_tests {
     #[test]
     fn a_button_answer_is_all_or_nothing() {
         let man = m("org.test.button.strict");
-        let ok = strict_values(&man, &json!({"a": 5, "t": "y"})).unwrap();
-        assert_eq!(ok, vec![("a".to_string(), json!(5.0)), ("t".to_string(), json!("y"))]);
-        for bad in [json!({"a": 5, "zz": 1}), json!({"a": 5, "b": "lots"}), json!({"a": 5, "go": 1}), json!({"t": 3}), json!([1, 2])] {
+        let ok = strict_values(&man, &json!({"a": 5, "t": "y", "on": 1, "n": 3.0})).unwrap();
+        assert_eq!(ok, vec![("a".to_string(), json!(5.0)), ("n".to_string(), json!(3.0)), ("on".to_string(), json!(true)), ("t".to_string(), json!("y"))]);
+        for bad in [
+            json!({"a": 5, "zz": 1}),
+            json!({"a": 5, "b": "lots"}),
+            json!({"a": 5, "go": 1}),
+            json!({"t": 3}),
+            json!([1, 2]),
+            json!({"on": 2}),
+            json!({"n": 2.5}),
+        ] {
             assert!(strict_values(&man, &bad).is_err(), "{bad}");
         }
         // The lenient check of parameter changes still keeps what fits.

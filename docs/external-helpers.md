@@ -17,7 +17,7 @@ and carries on. See [ADR 0001](adr/0001-external-effect-helpers.md) for why.
 | Load more plug-ins | Effect ▸ Load Plug-ins Through Helper… (`effect.helpers.load {path}`) hands a file or folder to the helpers that accept it (an OpenFX helper takes `.ofx` plug-ins and `.ofx.bundle` folders). |
 | Inspect | `effect.helpers.list` → `{helpers: [{program, name, version, loads, running, processes, max_processes, effects, restarts, error, features}], blocked}` (`processes` is how many processes run now, `max_processes` how many the helper allows, `features` the [extensions](#extensions) it announced); `effect.plugins.list` shows each effect's `source` (`helper: …`) and last render `error`. |
 | Errors | A failed render leaves the frame as it was and puts ⚠ after the effect's name in Effect Controls (hover for the message). The next render starts the helper again. An effect that stops its helper 3 times is turned off and listed in `helper_blocklist.txt` in the settings folder; the 3 stops are counted per effect across all processes of the helper (see [Parallel rendering](#parallel-rendering)), not per process. `effect.helpers.scan {"retry": true}` turns it back on. A helper that restarts 5 times in a minute (counted over all its processes) stays off until the next scan. |
-| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, and for the answer to a [button](#buttons); fractions allowed, default 2, at most 600). A helper idle for 30 s is pinged before it is used again. |
+| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, fractions allowed, default 2, at most 600) and `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` (seconds a [button](#buttons) press waits for its answer, the wait for a free process included; default 10). A helper idle for 30 s is pinged before it is used again. |
 
 Helpers are not available in the web build.
 
@@ -188,12 +188,14 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
 - **Answer.** Exactly one of:
   - `{"op":"set_params","values":{"ev":1.0,"kelvin":3000,"file":"P:/x.exr","tint":[1,0.5,0.2,1]},"message":"optional text for the user"}`:
     `values` maps parameter ids to new values in the units of [parameter changes](#parameter-changes)
-    (numbers for sliders, angles, popups (0-based) and checkboxes (`0` / `1` or a bool), arrays
+    (numbers for sliders, angles and popups (0-based), `true` / `false` or exactly `0` / `1` for
+    checkboxes, whole numbers for `"integer": true` sliders (`3.0` counts), arrays
     for colours, points and point3, strings for text and hidden parameters, the layer id or `null`
     for layers). EffectCraft checks the whole answer first: an id the effect doesn't have, a
     button's id, a value of the wrong type or shape, a number that isn't finite, a popup index out
     of range or a layer that isn't in the comp refuses it as a whole, and nothing is set (the
-    reason is shown). Slider values are clamped to the slider range. Otherwise every value is set
+    reason is shown). A slider value outside the slider's range is clamped to it (as `prop.set`
+    clamps), not refused. Otherwise every value is set
     at the current time as **one undo step**; an animated parameter gets a keyframe there, as an
     edit in Effect Controls does. Setting them sends no `param_changed`.
   - `{"op":"done"}`: nothing to set.
@@ -202,13 +204,19 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
   `message` and the error are shown to the user and returned by `effect.pluginButton`
   (`{effect, param, applied: [ids], message}`; an error fails the command).
 - **No callbacks.** A button is not a render: the helper may not ask `input_at`, `layer_input`,
-  `params_at` or `layer_masks` while it answers. If it does, EffectCraft answers with nothing
+  `params_at`, `layer_masks` or `layer_channel` while it answers. If it does, EffectCraft answers with nothing
   (`null`) so the conversation stays in step, and refuses the press when the final answer comes.
-- **Time and restarts.** The press waits for a free process at most `EFFECTCRAFT_HELPER_EDIT_TIMEOUT`
-  (default 2 s) and for the answer as long again: the user is waiting. Otherwise it is treated like
-  a render: a helper that isn't running is started (start-up has the load timeout), and one that
-  exits, misses the time or answers anything else is stopped and counts towards turning the
-  effect off. A turned-off effect's buttons answer with that message.
+- **Time and restarts.** The user is waiting, so a press never waits for the helper to start or
+  load. It uses a process that runs, is idle and has replayed every `load`, like a parameter
+  change. When the helper isn't running, the press is refused at once ("the effect helper is
+  starting; try again in a moment") and the helper is started in the background, so the next
+  press finds it; while a process still replays `load`s it is refused ("still loading plug-ins").
+  The wait for a free process and the answer take at most `EFFECTCRAFT_HELPER_BUTTON_TIMEOUT` in
+  all (default 10 s: a press may read a file). A helper that misses that time is stopped (its
+  late answer would be out of step) and started again by the next render, but this does **not**
+  count towards turning the effect off. One that exits or answers anything but `set_params` /
+  `done` / `error` is stopped and counts, as in a render. A turned-off effect's buttons answer
+  with that message.
 
 Rust helpers built on `serve` read EffectCraft's features with `Provider::hello` and answer
 presses with `EffectPlugin::button` of their effects.
@@ -242,12 +250,16 @@ offers this only when EffectCraft's `hello` lists `layer_channel`; without it, k
   for `layer_input`). The layer's start, in point, time stretch, time remapping and footage
   interpretation (frame rate, the held frame for a missing sequence frame) apply exactly as for
   its own picture, so the helper never guesses the frame. None of that layer's effects or masks
-  apply: these are data passes.
-- **Channels into RGBA.** The group's channels are ordered by name, R G B A (or red green blue
-  alpha, X Y Z, U V), then the rest in stored order, and mapped: 1 channel → R, G and B; 2 → R and
-  G (B = 0); 3 → R, G, B; 4 or more → R, G, B, A (the first four). Alpha is 1 when there is no
-  fourth channel. Values are raw linear floats as stored: no colour management, no
-  premultiplication, no clamping.
+  apply: these are data passes. The layer's in and out points don't cut it off: at a time where
+  the layer isn't shown, the answer is still the source frame its timing maps that time to (the
+  first or last frame, or the held one), not `null`.
+- **Channels into RGBA.** The group's channels go where EXtractoR's popups show them, by name
+  in any case: `R` / `red` / `X` / `U` into red, `G` / `green` / `Y` / `V` into green, `B` /
+  `blue` / `Z` into blue, `A` / `alpha` into alpha (so `R G A` puts A into alpha and leaves blue
+  0); a group of one channel goes into red, green and blue. A colour without a channel is 0,
+  alpha without one is 1. A group none of whose channels has such a name maps by count in stored
+  order: 2 → R, G (B = 0); 3 → R, G, B; 4 or more → R, G, B, A (the first four). Values are raw
+  linear floats as stored: no colour management, no premultiplication, no clamping.
 - **Grid.** The image is resampled into the render's frame like `layer_input` (same size, origin
   and scale, centred when the layers differ in size, so reduced-resolution previews work), with a
   box filter where the frame is coarser than the channels (a guide pass stays a local average).

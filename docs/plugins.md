@@ -401,8 +401,8 @@ effects can be registered.
 * **`PluginHost::layer_channel(param_id, layer_time)`** (default `None`) gives a channel
   parameter's group of the source frame its layer shows at that layer time (that layer's
   timing and footage interpretation applied, none of its effects or masks), channels mapped into
-  RGBA by name (1 → R, G, B; 2 → R, G, B = 0; 3 → R, G, B; 4 → R, G, B, A; alpha 1 without a
-  fourth), raw values, resampled into the frame's grid like `layer_input` (box filtered when
+  RGBA by name as EXtractoR shows them (R/X/U → red, G/Y/V → green, B/Z → blue, A → alpha; one
+  channel into red, green and blue; unnamed channels by count; alpha 1 without one), raw values, resampled into the frame's grid like `layer_input` (box filtered when
   coarser). See [Footage channels](external-helpers.md#footage-channels).
 * **`PluginHost::masks()`** (default none) gives the layer's enabled masks at the render time as
   `MaskPath { name, closed, mode, inverted, opacity, feather, expansion, vertices, in_tangents,

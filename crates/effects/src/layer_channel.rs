@@ -52,7 +52,8 @@ pub fn channel_reads(effect: &str, params: &Params) -> Vec<(u64, String)> {
     let Some(pairs) = d.as_ref().and_then(|m| m.get(effect)) else { return vec![] };
     let mut out: Vec<(u64, String)> = vec![];
     for (channel, layer) in pairs {
-        let group = params.s(channel);
+        // (as the render reads it: surrounding spaces are no part of the name)
+        let group = params.s(channel).trim();
         let Some(lid) = params.get(layer).and_then(|v| v.as_layer()) else { continue };
         if group.is_empty() || out.iter().any(|(l, g)| *l == lid && g == group) {
             continue;

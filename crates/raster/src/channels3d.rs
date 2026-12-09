@@ -207,51 +207,49 @@ pub use craft_exr::channels::split_channel;
 
 impl AuxChannels {
     /// The positions in [`AuxChannels::channels`] of OpenEXR layer `layer`'s channels (the
-    /// layer is the name before a channel's last `.`), in the layer's own order: its red, green,
-    /// blue and alpha channels first in that order (also `X Y Z`, `U V` and the spelled-out
-    /// colour names, any case; files store channels sorted, `B G R`), then any others in stored
-    /// order. Empty when the layer has no channel here.
+    /// layer is the name before a channel's last `.`), in stored order. Empty when the layer has
+    /// no channel here.
     pub fn layer_channels(&self, layer: &str) -> Vec<usize> {
-        let chans: Vec<(usize, &str)> =
-            self.channels.iter().enumerate().filter(|(_, (n, _))| split_channel(n).0 == layer).map(|(i, (n, _))| (i, split_channel(n).1)).collect();
-        const SLOTS: [&[&str]; 4] = [&["R", "red", "X", "U"], &["G", "green", "Y", "V"], &["B", "blue", "Z"], &["A", "alpha"]];
-        let mut out: Vec<usize> = vec![];
-        for slot in SLOTS {
-            if let Some((i, _)) = chans.iter().find(|(i, c)| !out.contains(i) && slot.iter().any(|w| c.eq_ignore_ascii_case(w))) {
-                out.push(*i);
-            }
-        }
-        for (i, _) in &chans {
-            if !out.contains(i) {
-                out.push(*i);
-            }
-        }
-        out
+        self.channels.iter().enumerate().filter(|(_, (n, _))| split_channel(n).0 == layer).map(|(i, _)| i).collect()
     }
 
     /// OpenEXR layer `layer` as a picture of the planes' size, values as stored (no colour
-    /// conversion, no premultiplication, no clamping). Its channels, in the order of
-    /// [`AuxChannels::layer_channels`], go into the picture as follows: one channel into red,
-    /// green and blue; two into red and green (blue 0); three into red, green and blue; four or
-    /// more: the first four into red, green, blue and alpha. Alpha is 1 when the layer has no
-    /// fourth channel. `None` when the layer has no channel here or a plane is not the planes'
-    /// size.
+    /// conversion, no premultiplication, no clamping). Its channels go where the channel popups
+    /// show them ([`AuxChannels::layer_rgba`], by name, any case: R / red / X / U into red, G /
+    /// green / Y / V into green, B / blue / Z into blue, A / alpha into alpha; a layer of one
+    /// channel into red, green and blue); a colour without a channel is 0 and alpha without one
+    /// is one. A layer none of whose channels has such a name maps by count in stored order: two into
+    /// red and green, three into red, green and blue, four or more: the first four into red,
+    /// green, blue and alpha. `None` when the layer has no channel here or a plane is not the
+    /// planes' size.
     pub fn layer_image(&self, layer: &str) -> Option<crate::Image> {
-        let idx = self.layer_channels(layer);
-        let n = (self.width as usize).checked_mul(self.height as usize)?;
-        let planes: Vec<&[f32]> = idx.iter().take(4).map(|&i| self.channels.get(i).map(|(_, v)| v.as_slice())).collect::<Option<_>>()?;
-        if planes.is_empty() || planes.iter().any(|p| p.len() != n) {
+        let all = self.layer_channels(layer);
+        if all.is_empty() {
             return None;
         }
+        let named = craft_exr::channels::layer_rgba(self.channels.iter().map(|(n, _)| n.as_str()), layer);
+        let slots: [Option<usize>; 4] = if named.iter().any(Option::is_some) {
+            named
+        } else {
+            let at = |k: usize| all.get(k).copied();
+            match all.len() {
+                2 => [at(0), at(1), None, None],
+                3 => [at(0), at(1), at(2), None],
+                _ => [at(0), at(1), at(2), at(3)],
+            }
+        };
+        let n = (self.width as usize).checked_mul(self.height as usize)?;
+        let plane = |slot: Option<usize>| -> Option<Option<&[f32]>> {
+            match slot {
+                None => Some(None),
+                Some(i) => self.channels.get(i).map(|(_, v)| v.as_slice()).filter(|v| v.len() == n).map(Some),
+            }
+        };
+        let planes = [plane(slots[0])?, plane(slots[1])?, plane(slots[2])?, plane(slots[3])?];
         let mut img = crate::Image::new(self.width, self.height);
         for (k, px) in img.data.iter_mut().enumerate() {
-            let v = |c: usize| planes.get(c).map_or(0.0, |p| p[k]);
-            *px = match planes.len() {
-                1 => [v(0), v(0), v(0), 1.0],
-                2 => [v(0), v(1), 0.0, 1.0],
-                3 => [v(0), v(1), v(2), 1.0],
-                _ => [v(0), v(1), v(2), v(3)],
-            };
+            let v = |c: usize, empty: f32| planes[c].map_or(empty, |p| p[k]);
+            *px = [v(0, 0.0), v(1, 0.0), v(2, 0.0), v(3, 1.0)];
         }
         Some(img)
     }
@@ -670,6 +668,12 @@ mod tests {
         assert_eq!(a.layer_image("depth").map(|i| i.data), Some(vec![[7.0, 7.0, 7.0, 1.0]]));
         assert_eq!(a.layer_image("uv").map(|i| i.data), Some(vec![[0.75, 0.25, 0.0, 1.0]]));
         assert_eq!(a.layer_image("missing"), None);
+        // A named alpha goes into alpha, whatever is missing before it.
+        let mut rga = AuxChannels::new(1, 1, 1.0);
+        for (n, v) in [("mask.A", 0.5), ("mask.G", 2.0), ("mask.R", 1.0)] {
+            rga.channels.push((n.into(), vec![v]));
+        }
+        assert_eq!(rga.layer_image("mask").map(|i| i.data), Some(vec![[1.0, 2.0, 0.0, 0.5]]));
         let need = AuxNeed::Lookups(vec![AuxLookup::Layer("albedo".into())]);
         assert_eq!(need.resolve(&a).unwrap(), ["albedo.B", "albedo.G", "albedo.R"]);
     }
