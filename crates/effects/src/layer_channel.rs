@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::sync::{PoisonError, RwLock};
 
 use crate::util::gen_image;
-use crate::{Buf, EffectCtx, Image, LayerPixels, Params};
+use crate::{Buf, EffectCtx, Image, LayerChannel, LayerPixels, Params};
 use effectcraft_raster::Px;
+use effectcraft_raster::channels3d::LayerPlanes;
 
 /// Per effect id: its channel parameters as (channel parameter id, layer parameter id).
 static DECLARED: RwLock<Option<HashMap<String, Vec<(String, String)>>>> = RwLock::new(None);
@@ -71,31 +72,84 @@ pub fn channel_reads(effect: &str, params: &Params) -> Vec<(u64, String)> {
 /// [`crate::AuxChannels::layer_image`] says, values as stored. Box filtered where the grid is
 /// coarser than the channels, so a reduced preview reads local averages. The comp time is found
 /// as a plug-in's layer input finds it. `None` when no layer is chosen, it is not footage, its
-/// footage has no such layer, or there is no frame.
+/// footage has no such layer, or there is no frame. Only the grid's pixels are made: the planes
+/// are sampled where they land, not first turned into a picture of their own size.
 pub fn layer_channel_image(ctx: &EffectCtx, grid: &Buf, layer_param: &str, group: &str, layer_time: f64) -> Option<Image> {
     let lid = ctx.params.get(layer_param)?.as_layer()?;
     let host = ctx.env.host?;
     let other = host.layer_channel_at(lid, ctx.env.comp_time + (layer_time - ctx.time), group)?;
-    Some(fit_layer_area(ctx, grid, &other))
+    fit_channel_area(ctx, grid, &other)
+}
+
+/// [`fit_layer_area`] of the picture `other`'s planes make, read from the planes directly.
+/// `None` when its footage has no such layer.
+pub fn fit_channel_area(ctx: &EffectCtx, b: &Buf, other: &LayerChannel) -> Option<Image> {
+    let planes = other.aux.layer_planes(&other.group)?;
+    Some(fit_area(ctx, b, &planes, other.offset, other.scale, other.size))
 }
 
 /// [`crate::util::fit_layer`] (centred, not stretched) with a box filter where `b`'s pixels
 /// cover more than one of `other`'s: each pixel is the area-weighted average of the pixels it
 /// covers (outside `other` counts as transparent), else a bilinear sample.
 pub fn fit_layer_area(ctx: &EffectCtx, b: &Buf, other: &LayerPixels) -> Image {
-    let (ls, os) = (ctx.layer_size, other.size);
+    fit_area(ctx, b, &other.buf.img, other.buf.offset, other.buf.scale, other.size)
+}
+
+/// Pixels to resample: a picture, or a channel group's planes read as one.
+trait Source: Sync {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    /// The pixel at (`x`, `y`), transparent black outside.
+    fn get(&self, x: i64, y: i64) -> Px;
+    /// A bilinear sample, transparent outside ([`Image::sample_bilinear`]).
+    fn bilinear(&self, x: f64, y: f64) -> Px;
+}
+
+impl Source for Image {
+    fn width(&self) -> u32 {
+        self.width
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+    fn get(&self, x: i64, y: i64) -> Px {
+        Image::get(self, x, y)
+    }
+    fn bilinear(&self, x: f64, y: f64) -> Px {
+        self.sample_bilinear(x, y)
+    }
+}
+
+impl Source for LayerPlanes<'_> {
+    fn width(&self) -> u32 {
+        self.width
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+    fn get(&self, x: i64, y: i64) -> Px {
+        LayerPlanes::get(self, x, y)
+    }
+    fn bilinear(&self, x: f64, y: f64) -> Px {
+        self.sample_bilinear(x, y)
+    }
+}
+
+/// [`fit_layer_area`] of `src`, a buffer at `offset` / `scale` (as [`Buf`]'s) of a layer of
+/// `size` layer pixels. Row-parallel.
+fn fit_area<S: Source>(ctx: &EffectCtx, b: &Buf, src: &S, offset: [f64; 2], scale: f64, size: [f64; 2]) -> Image {
+    let (ls, os) = (ctx.layer_size, size);
     let (dx, dy) = ((os[0] - ls[0]) * 0.5, (os[1] - ls[1]) * 0.5);
     let inv = 1.0 / b.scale.max(1e-9);
-    let k = other.buf.scale * inv;
-    let src = &other.buf.img;
+    let k = scale * inv;
     // A point of the grid (in its pixels) in `other`'s layer pixels, then in its buffer's pixels.
     let at = |x: f64, y: f64| ((x - b.offset[0]) * inv + dx, (y - b.offset[1]) * inv + dy);
-    let to_src = |q: (f64, f64)| (q.0 * other.buf.scale + other.buf.offset[0], q.1 * other.buf.scale + other.buf.offset[1]);
+    let to_src = |q: (f64, f64)| (q.0 * scale + offset[0], q.1 * scale + offset[1]);
     gen_image(b.img.width, b.img.height, |x, y| {
         let (x, y) = (x as f64, y as f64);
         if k <= 1.0 + 1e-9 {
             let c = to_src(at(x + 0.5, y + 0.5));
-            return src.sample_bilinear(c.0, c.1);
+            return src.bilinear(c.0, c.1);
         }
         let (x0, y0) = to_src(at(x, y));
         let (x1, y1) = to_src(at(x + 1.0, y + 1.0));
@@ -105,14 +159,14 @@ pub fn fit_layer_area(ctx: &EffectCtx, b: &Buf, other: &LayerPixels) -> Image {
 
 /// The area-weighted average of `src` over the rectangle `[x0, y0, x1, y1]` (pixel units,
 /// pixel `i` covering `[i, i + 1)`); outside the image counts as transparent black.
-fn box_average(src: &Image, [x0, y0, x1, y1]: [f64; 4]) -> Px {
+fn box_average<S: Source>(src: &S, [x0, y0, x1, y1]: [f64; 4]) -> Px {
     let area = (x1 - x0) * (y1 - y0);
     if !area.is_finite() || area <= 0.0 {
         return [0.0; 4];
     }
     let span = |a: f64, b: f64, n: u32| -> (i64, i64) { ((a.floor().max(0.0)) as i64, (b.ceil().min(n as f64)) as i64) };
-    let (cx0, cx1) = span(x0, x1, src.width);
-    let (cy0, cy1) = span(y0, y1, src.height);
+    let (cx0, cx1) = span(x0, x1, src.width());
+    let (cy0, cy1) = span(y0, y1, src.height());
     let mut sum = [0.0f64; 4];
     for py in cy0..cy1 {
         let wy = (y1.min(py as f64 + 1.0) - y0.max(py as f64)).max(0.0);
@@ -154,5 +208,40 @@ mod tests {
             assert!((p[0] - 0.5).abs() < 1e-6, "a checkerboard averages to grey, not one of its pixels: {p:?}");
         }
         assert!(out.get(1, 0)[1] > out.get(0, 0)[1], "each pixel averages its own area");
+    }
+
+    /// Reading a channel group's planes straight into the grid gives what turning them into a
+    /// picture first and resampling that gave, finer and coarser, centred and offset, also where
+    /// the grid reaches past the planes (alpha of a group without an alpha channel is 1 inside
+    /// and 0 outside).
+    #[test]
+    fn sampling_the_planes_matches_resampling_their_picture() {
+        let (w, h) = (13u32, 9u32);
+        let n = (w * h) as usize;
+        let ramp = |f: f32| (0..n).map(|i| (i as f32 * f).sin() * 3.0).collect::<Vec<f32>>();
+        let aux = std::sync::Arc::new(crate::AuxChannels {
+            width: w,
+            height: h,
+            scale: 0.5,
+            channels: vec![("albedo.R".into(), ramp(0.37)), ("albedo.G".into(), ramp(1.1)), ("albedo.B".into(), ramp(-0.23))],
+            ..Default::default()
+        });
+        let Some(img) = aux.layer_image("albedo") else { panic!("the group maps to a picture") };
+        let params = Params::default();
+        let (mut outside, mut inside) = (false, false);
+        for (grid_scale, layer_size, origin) in [(1.0, [20.0, 14.0], [1.5, -2.0]), (0.13, [26.0, 18.0], [0.0; 2]), (0.5, [30.0, 30.0], [3.0, 0.25])] {
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size, seed: 0, adjustment: false, env: Default::default() };
+            let (gw, gh) = ((layer_size[0] * grid_scale).ceil() as u32 + 2, (layer_size[1] * grid_scale).ceil() as u32 + 2);
+            let grid = Buf { img: Image { width: gw, height: gh, data: vec![] }, offset: [1.0, 1.0], scale: grid_scale };
+            let (offset, size) = ([origin[0] * aux.scale, origin[1] * aux.scale], [26.0, 18.0]);
+            let pixels = LayerPixels { buf: Buf { img: img.clone(), offset, scale: aux.scale }, size };
+            let channel = LayerChannel { aux: aux.clone(), group: "albedo".into(), offset, scale: aux.scale, size };
+            let want = fit_layer_area(&ctx, &grid, &pixels);
+            let Some(got) = fit_channel_area(&ctx, &grid, &channel) else { panic!("the group is there") };
+            assert_eq!(got.data, want.data, "grid scale {grid_scale}");
+            outside |= got.data.iter().any(|p| p[3] == 0.0);
+            inside |= got.data.iter().any(|p| p[3] > 0.0);
+        }
+        assert!(outside && inside, "the grids reach past the planes");
     }
 }

@@ -90,7 +90,8 @@ happens when producing the answer needs an effect of the same helper: for exampl
 asking for the previous frame of a layer that also has a retime effect from the same helper.
 The helper must serve it completely (with its own callbacks, nested up to 16 deep) and then
 keep waiting. Images for callbacks are placed after the frame in the exchange file and freed
-when the render ends.
+when the render ends. They are read-only for the helper: the same question asked again in one
+render (same callback, parameter and time) is answered with the same image ref, not a new copy.
 
 ### Extensions
 

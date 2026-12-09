@@ -81,30 +81,57 @@ impl Exchange {
             return Err(format!("image is {}×{} but has {} pixels", at.width, at.height, pixels.len()));
         }
         let (start, _) = Self::range(at)?;
-        write_all_at(&self.file, bytemuck::cast_slice(pixels), start).map_err(io)
+        in_chunks(bytemuck::cast_slice(pixels), start, |c, at| write_all_at(&self.file, c, at)).map_err(io)
     }
 
-    /// Read the image `at` describes into `out` (which must have its size).
+    /// Read the image `at` describes into `out` (which must have its size). An image that ends
+    /// past the end of the file is an error before anything is read, so `out` is only changed
+    /// by a read that has all the pixels to give.
     pub fn read_into(&self, at: &ImageRef, out: &mut [[f32; 4]]) -> Result<(), String> {
         if at.pixels() != Some(out.len()) {
             return Err(format!("image is {}×{} but the buffer has {} pixels", at.width, at.height, out.len()));
         }
-        let (start, _) = Self::range(at)?;
-        read_exact_at(&self.file, bytemuck::cast_slice_mut(out), start).map_err(io)
+        let start = self.check_in_file(at)?;
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(out);
+        let mut offset = start;
+        for c in bytes.chunks_mut(CHUNK) {
+            read_exact_at(&self.file, c, offset).map_err(io)?;
+            offset = offset.saturating_add(c.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Read the image `at` describes into `out`, resized to fit (its memory reused when it is
+    /// large enough already).
+    pub fn read_to_vec(&self, at: &ImageRef, out: &mut Vec<[f32; 4]>) -> Result<(), String> {
+        let n = at.pixels().ok_or_else(|| format!("image {}×{} is too large", at.width, at.height))?;
+        // Look at the file before allocating: a hostile ref must not cost a huge buffer.
+        self.check_in_file(at)?;
+        if out.capacity() < n {
+            // New memory: a zeroed allocation costs nothing until the read fills it.
+            *out = vec![[0.0; 4]; n];
+        } else {
+            // Only pixels past the old length are filled before the read overwrites them all.
+            out.resize(n, [0.0; 4]);
+        }
+        self.read_into(at, out)
     }
 
     /// Read the image `at` describes.
     pub fn read(&self, at: &ImageRef) -> Result<Vec<[f32; 4]>, String> {
-        let n = at.pixels().ok_or_else(|| format!("image {}×{} is too large", at.width, at.height))?;
-        // Look at the file before allocating: a hostile ref must not cost a huge buffer.
-        let (_, end) = Self::range(at)?;
+        let mut out = vec![];
+        self.read_to_vec(at, &mut out)?;
+        Ok(out)
+    }
+
+    /// The start of the image `at` describes, checked to lie wholly inside the file.
+    fn check_in_file(&self, at: &ImageRef) -> Result<u64, String> {
+        let (start, end) = Self::range(at)?;
         let len = self.file.metadata().map_err(io)?.len();
         if end > len {
             return Err(format!("frame exchange: the image ends at byte {end} but the file has {len}"));
         }
-        let mut out = vec![[0.0f32; 4]; n];
-        self.read_into(at, &mut out)?;
-        Ok(out)
+        Ok(start)
     }
 }
 
@@ -115,6 +142,21 @@ impl Exchange {
 /// limit, so in 32 bpc one process holds about 128 images of 7680×4320 at once, or 16 of
 /// 16384×16384.
 const MAX_EXTENT: u64 = 1 << 36;
+
+/// Images go to and from the file in pieces of this many bytes: on Windows one write of a whole
+/// UHD frame (127 MiB) took about three times as long as the same bytes in pieces of 16 MiB or
+/// less (measured: 130 ms against 42 ms; reads change little).
+const CHUNK: usize = 4 << 20;
+
+/// `f(piece, offset)` for each [`CHUNK`]-sized piece of `bytes`, which start at `start`.
+fn in_chunks(bytes: &[u8], start: u64, mut f: impl FnMut(&[u8], u64) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut offset = start;
+    for c in bytes.chunks(CHUNK) {
+        f(c, offset)?;
+        offset = offset.saturating_add(c.len() as u64);
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {

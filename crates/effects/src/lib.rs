@@ -342,13 +342,18 @@ impl Buf {
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
+        if let Some(p) = self.padded(pad) {
+            *self = p;
+        }
+    }
+    /// A copy grown as [`Buf::pad`] grows it; `None` when that adds nothing (the buffer stays
+    /// as it is), so a caller that keeps the original needs no copy of its own.
+    pub fn padded(&self, pad: u32) -> Option<Buf> {
         let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
         if eff == 0 {
-            return;
+            return None;
         }
-        self.img = self.img.padded(eff);
-        self.offset[0] += eff as f64;
-        self.offset[1] += eff as f64;
+        Some(Buf { img: self.img.padded(eff), offset: [self.offset[0] + eff as f64, self.offset[1] + eff as f64], scale: self.scale })
     }
 }
 
@@ -557,6 +562,19 @@ pub struct LayerPixels {
     pub size: [f64; 2],
 }
 
+/// One OpenEXR layer (`group`) of the footage another layer shows
+/// ([`EffectHost::layer_channel_at`]): the planes it is read from, not a copy of them, placed
+/// like a [`LayerPixels`] buffer (`offset` and `scale` as [`Buf`]'s, `size` as
+/// [`LayerPixels::size`]). [`AuxChannels::layer_planes`] reads them.
+#[derive(Clone, Debug)]
+pub struct LayerChannel {
+    pub aux: std::sync::Arc<AuxChannels>,
+    pub group: String,
+    pub offset: [f64; 2],
+    pub scale: f64,
+    pub size: [f64; 2],
+}
+
 /// Services the renderer offers effects that look beyond their own pixels.
 pub trait EffectHost: Sync {
     /// Pixels entering the effect stack, in effect space, before any effects. For an
@@ -643,8 +661,9 @@ pub trait EffectHost: Sync {
     /// [`EffectHost::layer_at`]: the source frame the layer's own picture shows then (its start,
     /// in point, stretch, Time Remap and footage interpretation), without its masks and effects,
     /// values as stored. `None` when the layer is not footage, its footage has no such layer, or
-    /// there is no frame. See [`crate::layer_channel`].
-    fn layer_channel_at(&self, _id: u64, _comp_time: f64, _group: &str) -> Option<LayerPixels> {
+    /// there is no frame. The planes are handed over as they are, so a reader samples only what
+    /// it needs. See [`crate::layer_channel`].
+    fn layer_channel_at(&self, _id: u64, _comp_time: f64, _group: &str) -> Option<LayerChannel> {
         None
     }
 }

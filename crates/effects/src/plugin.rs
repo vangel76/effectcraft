@@ -802,6 +802,12 @@ pub trait EffectPlugin: Send + Sync {
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, _host: &dyn PluginHost) -> Result<(), String> {
         self.render(frame, params, time)
     }
+    /// Whether a render that fails leaves `frame`'s pixels untouched. Default false: the host
+    /// then keeps a copy of the frame to put back. A plug-in that only writes its result once it
+    /// has all of it (an external helper) says true and saves that copy of every frame.
+    fn keeps_frame_on_error(&self) -> bool {
+        false
+    }
     /// Whether rendering reads the layer at other times (its neighbouring frames). Default
     /// false; the render cache keys a layer with such an effect on its layer time. WebAssembly
     /// ABI 2 plug-ins return true.
@@ -1161,7 +1167,7 @@ impl PluginHost for RenderHost<'_, '_> {
     }
 }
 
-fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
+fn run_slot(slot: usize, ctx: &EffectCtx, buf: Buf) -> Buf {
     let Some(plugin) = SLOTS[slot].get() else { return buf };
     let m = plugin.manifest();
     let texts = flatten_texts(m, ctx.params);
@@ -1171,14 +1177,17 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
         let host = RenderHost { ctx, manifest: m, width: buf.img.width, height: buf.img.height, offset: buf.offset, scale: buf.scale };
         plugin.padding_v2(&PluginParams { manifest: m, flat: &flat, texts: &texts }, ctx.time, buf.scale, ctx.layer_size, key, &host).min(MAX_PADDING)
     };
-    let before = buf.clone();
-    // Padding moves the layer origin, which points are measured from.
-    let flat = if pad > 0 {
-        buf.pad(pad);
-        flatten(m, ctx, &buf)
-    } else {
-        flat
+    // What a failed render leaves: the frame as it came. Padding makes a new buffer anyway, so
+    // the one that came is kept as it is; otherwise it is copied, unless the plug-in leaves the
+    // frame alone when it fails.
+    let padded = if pad > 0 { buf.padded(pad) } else { None };
+    let (before, mut buf) = match padded {
+        Some(p) => (Some(buf), p),
+        None if plugin.keeps_frame_on_error() => (None, buf),
+        None => (Some(buf.clone()), buf),
     };
+    // Padding moves the layer origin, which points are measured from.
+    let flat = if pad > 0 { flatten(m, ctx, &buf) } else { flat };
     let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
     let (width, height, offset, scale) = (buf.img.width, buf.img.height, buf.offset, buf.scale);
     let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
@@ -1186,7 +1195,7 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     if let Err(e) = plugin.render_v2(&mut frame, &params, ctx.time, &host) {
         log::warn!("plug-in `{}`: {e}", m.id);
         set_plugin_error(&m.id, Some(e));
-        return before;
+        return before.unwrap_or(buf);
     }
     if plugin_error(&m.id).is_some() {
         set_plugin_error(&m.id, None);
@@ -1522,5 +1531,54 @@ mod mask_tests {
         // The other layer, centred on this one as `layer_input` places it: (4, 6) + (30, 15).
         let other = other.unwrap();
         assert_eq!(other[0].vertices, vec![[(4.0 + 30.0) * 2.0 + 7.0, (6.0 + 15.0) * 2.0 + 9.0]]);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Asks for `pad` pixels of padding and fails; unless it says it keeps the frame on failure,
+    /// it scribbles over the frame first.
+    struct Fails {
+        m: PluginManifest,
+        pad: u32,
+        keeps: bool,
+    }
+
+    impl EffectPlugin for Fails {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+        fn padding(&self, _: &PluginParams, _: f64, _: f64, _: [f64; 2], _: u64) -> u32 {
+            self.pad
+        }
+        fn render(&self, frame: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            if !self.keeps {
+                frame.pixels.fill([9.0; 4]);
+            }
+            Err("failed".into())
+        }
+        fn keeps_frame_on_error(&self) -> bool {
+            self.keeps
+        }
+    }
+
+    /// A failed render leaves the frame as it came (size, place and pixels), padded or not, with
+    /// or without the host's backup copy.
+    #[test]
+    fn a_failed_render_returns_the_frame_as_it_came() {
+        for (i, (pad, keeps)) in [(0, false), (3, false), (0, true), (3, true)].into_iter().enumerate() {
+            let m: PluginManifest =
+                serde_json::from_value(json!({"api": 2, "id": format!("org.test.fallback.{i}"), "name": "Fails", "category": "Test", "params": []})).unwrap();
+            let spec = register_plugin(Arc::new(Fails { m, pad, keeps })).unwrap();
+            let img = crate::Image::filled(4, 3, [0.25, 0.5, 0.75, 1.0]);
+            let params = Params::default();
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [8.0, 6.0], seed: 0, adjustment: false, env: Default::default() };
+            let out = (spec.render)(&ctx, Buf { img: img.clone(), offset: [1.0, 2.0], scale: 0.5 });
+            assert_eq!((out.img.width, out.img.height, out.offset), (4, 3, [1.0, 2.0]), "pad {pad}, keeps {keeps}");
+            assert_eq!(out.img.data, img.data, "pad {pad}, keeps {keeps}");
+        }
     }
 }

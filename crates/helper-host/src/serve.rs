@@ -82,7 +82,16 @@ pub fn serve(provider: &mut dyn Provider) -> Result<(), String> {
 
 /// [`serve`] on any reader / writer.
 pub fn serve_io(provider: &mut dyn Provider, input: impl BufRead, output: impl Write) -> Result<(), String> {
-    let mut s = Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, effects: HashMap::new(), depth: 0, host_features: vec![] };
+    let mut s = Server {
+        provider,
+        input: Box::new(input),
+        output: Box::new(output),
+        exchange: None,
+        effects: HashMap::new(),
+        depth: 0,
+        host_features: vec![],
+        scratch: vec![],
+    };
     loop {
         let Some(req) = s.next_request()? else { return Ok(()) };
         if matches!(req, Request::Shutdown) {
@@ -102,7 +111,15 @@ struct Server<'p> {
     /// What EffectCraft announced in its `hello`: callbacks of extensions it doesn't list are
     /// not asked (an older EffectCraft would take them for a broken reply).
     host_features: Vec<String>,
+    /// The pixels of the last render, kept for the next so a frame isn't a new allocation each
+    /// time (a nested render, while this is in use, makes its own). Not kept past
+    /// [`MAX_KEPT_PIXELS`].
+    scratch: Vec<[f32; 4]>,
 }
+
+/// The largest frame buffer (in pixels) a helper keeps between renders: a padded UHD frame
+/// fits; a larger one is freed after its render.
+const MAX_KEPT_PIXELS: usize = 16 << 20;
 
 impl Server<'_> {
     /// The next request; `None` when the pipe closed.
@@ -224,7 +241,8 @@ impl Server<'_> {
             return Err("renders nested too deeply".into());
         }
         let exchange = self.exchange.as_mut().ok_or("no frame exchange file (hello first)")?;
-        let mut pixels = exchange.read(&r.frame)?;
+        let mut pixels = std::mem::take(&mut self.scratch);
+        exchange.read_to_vec(&r.frame, &mut pixels)?;
         let params = PluginParams { manifest: e.manifest(), flat: &r.flat, texts: &r.texts };
         let mut frame = PluginFrame {
             width: r.frame.width,
@@ -240,9 +258,15 @@ impl Server<'_> {
             e.render_v2(&mut frame, &params, r.time, &host)
         };
         self.depth = self.depth.saturating_sub(1);
-        result?;
-        let exchange = self.exchange.as_mut().ok_or("no frame exchange file")?;
-        exchange.write(&r.frame, &pixels)
+        let written = match result {
+            Ok(()) => self.exchange.as_mut().ok_or_else(|| "no frame exchange file".to_string()).and_then(|x| x.write(&r.frame, &pixels)),
+            Err(e) => Err(e),
+        };
+        // Kept for the next render unless a nested one kept its own meanwhile or it is too large.
+        if pixels.capacity() <= MAX_KEPT_PIXELS && pixels.capacity() > self.scratch.capacity() {
+            self.scratch = pixels;
+        }
+        written
     }
 
     /// Ask EffectCraft something during a render and wait for the answer, serving nested
