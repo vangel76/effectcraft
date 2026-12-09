@@ -350,7 +350,18 @@ effects can be registered.
   opaque plug-in data). `text` / `hidden` take no slot in `flat`; their strings are in
   `PluginParams::texts`, one per such parameter in declaration order, read with
   `PluginParams::text(id)`. `slider` gains `"integer": true` (shown with 0 decimals) and every
-  parameter an optional `"group"` path (`"Advanced/Edges"`; informational). `button`
+  parameter an optional `"group"` path (`"Advanced/Edges"`): Effect Controls draws consecutive
+  parameters (buttons included) with the same path under a twirl-down section per path segment,
+  nested, in manifest order, open by default; the twirl state is kept per effect instance. This is
+  only how they are drawn: property ids and paths, `flat` and `texts` don't change, and the
+  timeline shows the parameters as before. A `text` parameter may add `"browse": "file"` or
+  `"folder"`, which puts a "…" button after its field that fills it from the system's file or
+  folder dialog (one undo step, as typing it in is), and for files `"filters": [{"name":
+  "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32 extensions; the
+  dialog offers their extensions together). Both are read leniently: anything else means no
+  button or no filter, never a refused manifest, and hosts that don't know them ignore them
+  (unknown manifest keys are ignored). `effect.plugins.list` reports them (`browse`, `groups`).
+  `button`
   (`{"id": "load", "name": "Load Values", "type": "button"}`) is a push button: it has no value,
   takes no slot in `flat` or `texts`, is no property of the effect (not animatable) and shows in
   Effect Controls in its place; pressing it calls `EffectPlugin::button` (below). `channel`

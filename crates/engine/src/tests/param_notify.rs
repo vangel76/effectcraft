@@ -114,7 +114,7 @@ fn notifier(tag: &str, mode: Mode) -> Arc<Notifier> {
             param("link", PluginParamKind::Checkbox { default: false }),
             param("mirror", slider(0.0)),
             param("other", PluginParamKind::Layer),
-            param("label", PluginParamKind::Text { default: "x".into() }),
+            param("label", PluginParamKind::Text { default: "x".into(), browse: None, filters: None }),
             param("speed", slider(0.0)),
             param("secret", PluginParamKind::Hidden { default: String::new() }),
         ],

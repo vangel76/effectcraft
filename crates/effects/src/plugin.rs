@@ -107,10 +107,18 @@ pub enum PluginParamKind {
     },
     /// API 2: another layer of the composition (flattens to its id, -1 for none).
     Layer,
-    /// API 2: a string, shown as a text field; read with [`PluginParams::text`].
+    /// API 2: a string, shown as a text field; read with [`PluginParams::text`]. `browse`
+    /// (`"file"` / `"folder"`) adds a button that fills it from the system's file or folder
+    /// dialog, `filters` (`[{"name": "OpenEXR", "extensions": ["exr"]}]`) the file types offered;
+    /// both are read leniently ([`PluginParamKind::browse`], [`PluginParamKind::file_filters`]):
+    /// anything else means no button / no filter, never a refused manifest.
     Text {
         #[serde(default)]
         default: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browse: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filters: Option<serde_json::Value>,
     },
     /// API 2: a string that is not shown (opaque plug-in data); read with [`PluginParams::text`].
     Hidden {
@@ -133,6 +141,27 @@ pub enum PluginParamKind {
         default: String,
     },
 }
+
+/// What a text parameter's browse button picks ([`PluginParamKind::browse`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Browse {
+    File,
+    Folder,
+}
+
+/// One file type a file browse button offers ([`PluginParamKind::file_filters`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFilter {
+    /// What the dialog calls it (may be empty).
+    pub name: String,
+    /// Lower case, without the dot.
+    pub extensions: Vec<String>,
+}
+
+/// The most file filters a browse button offers.
+pub const MAX_FILTERS: usize = 16;
+/// The most extensions one file filter has.
+pub const MAX_FILTER_EXTENSIONS: usize = 32;
 
 fn hundred() -> f64 {
     100.0
@@ -183,6 +212,41 @@ impl PluginParamKind {
             PluginParamKind::Button => "button",
             PluginParamKind::Channel { .. } => "channel",
         }
+    }
+    /// What a text parameter's browse button picks (`browse`: `"file"` or `"folder"`, any case);
+    /// `None` for anything else.
+    pub fn browse(&self) -> Option<Browse> {
+        let PluginParamKind::Text { browse: Some(b), .. } = self else { return None };
+        match b.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "file" => Some(Browse::File),
+            "folder" => Some(Browse::Folder),
+            _ => None,
+        }
+    }
+    /// A file browse button's file types (`filters`): at most [`MAX_FILTERS`] filters with a
+    /// name and at most [`MAX_FILTER_EXTENSIONS`] extensions each (letters and digits, at most 16
+    /// characters, a leading `.` or `*.` dropped). Entries that don't fit are left out; empty for
+    /// anything but a text parameter with a file browse button.
+    pub fn file_filters(&self) -> Vec<FileFilter> {
+        let PluginParamKind::Text { filters: Some(f), .. } = self else { return vec![] };
+        if self.browse() != Some(Browse::File) {
+            return vec![];
+        }
+        let ext = |v: &serde_json::Value| -> Option<String> {
+            let e = v.as_str()?.trim();
+            let e = e.strip_prefix("*.").or_else(|| e.strip_prefix('.')).unwrap_or(e);
+            (!e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric())).then(|| e.to_ascii_lowercase())
+        };
+        f.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let extensions: Vec<String> = f.get("extensions")?.as_array()?.iter().filter_map(ext).take(MAX_FILTER_EXTENSIONS).collect();
+                let name: String = f.get("name").and_then(serde_json::Value::as_str).unwrap_or("").trim().chars().take(64).collect();
+                (!extensions.is_empty()).then_some(FileFilter { name, extensions })
+            })
+            .take(MAX_FILTERS)
+            .collect()
     }
     /// Whether the parameter is a push button ([`PluginParamKind::Button`]): no value, no
     /// property.
@@ -277,7 +341,7 @@ impl PluginManifest {
             {
                 return Err(format!("plug-in `{}`: channel `{}` needs `layer` to name a layer parameter of the effect", self.id, p.id));
             }
-            if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } = &p.kind
+            if let PluginParamKind::Text { default, .. } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } = &p.kind
                 && default.len() > MAX_TEXT
             {
                 return Err(format!("plug-in `{}`: the default of `{}` is longer than {MAX_TEXT} bytes", self.id, p.id));
@@ -839,7 +903,7 @@ fn param_spec(p: &PluginParam) -> Option<ParamSpec> {
         PluginParamKind::Color { default } => (Value::Color(*default), ParamUi::Color),
         PluginParamKind::Point3 { default } => (Value::Vec3(*default), ParamUi::Point3),
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
-        PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
+        PluginParamKind::Text { default, .. } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
         // (a channel group's name; Effect Controls shows the footage's groups in a popup)
         PluginParamKind::Channel { default, .. } => (Value::Str(default.clone()), ParamUi::Text),
@@ -998,7 +1062,7 @@ pub fn flatten_texts(m: &PluginManifest, params: &Params) -> Vec<String> {
     m.params
         .iter()
         .filter_map(|p| match &p.kind {
-            PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } => {
+            PluginParamKind::Text { default, .. } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } => {
                 Some(match params.get(&p.id) {
                     Some(Value::Str(s)) => s.clone(),
                     _ => default.clone(),
@@ -1152,7 +1216,7 @@ mod notify_tests {
                 p("pt", PluginParamKind::Point { default: [0.5, 0.5] }),
                 p("col", PluginParamKind::Color { default: [1.0; 4] }),
                 p("l", PluginParamKind::Layer),
-                p("t", PluginParamKind::Text { default: "x".into() }),
+                p("t", PluginParamKind::Text { default: "x".into(), browse: None, filters: None }),
             ],
         }
     }
@@ -1285,6 +1349,57 @@ mod button_tests {
         let mut bad = man.clone();
         bad.params[2].kind = PluginParamKind::Channel { layer: "a".into(), default: String::new() };
         assert!(bad.validate().is_err());
+    }
+
+    /// Groups are only how Effect Controls draws the parameters: the same values, texts and
+    /// property ids as without them.
+    #[test]
+    fn groups_change_no_positions_or_ids() {
+        let grouped: PluginManifest = serde_json::from_value(json!({"api": 2, "id": "org.test.groups.on", "name": "G", "category": "Test", "params": [
+            {"id": "a", "name": "A", "type": "slider", "default": 1, "group": "Bloom"},
+            {"id": "go", "name": "Go", "type": "button", "group": "Bloom/Advanced"},
+            {"id": "t", "name": "T", "type": "text", "default": "x", "group": "Bloom/Advanced"},
+            {"id": "b", "name": "B", "type": "slider", "default": 2}
+        ]}))
+        .unwrap();
+        let plain = PluginManifest {
+            id: "org.test.groups.off".into(),
+            params: grouped.params.iter().map(|p| PluginParam { group: String::new(), ..p.clone() }).collect(),
+            ..grouped.clone()
+        };
+        let mut params = Params::default();
+        params.values.insert("a".into(), Value::Scalar(3.0));
+        params.values.insert("b".into(), Value::Scalar(4.0));
+        assert_eq!(flatten_params(&grouped, &params, [0.0; 2], 1.0), flatten_params(&plain, &params, [0.0; 2], 1.0));
+        assert_eq!(flatten_texts(&grouped, &params), flatten_texts(&plain, &params));
+        let ids = |m: PluginManifest| register_plugin(Arc::new(Inert(m))).unwrap().params.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(grouped), ids(plain));
+    }
+
+    /// `browse` and `filters` are read leniently: what doesn't fit means no button or no filter,
+    /// never a refused manifest (and unknown keys are ignored).
+    #[test]
+    fn browse_and_filters_are_read_leniently() {
+        let m: PluginManifest = serde_json::from_value(json!({"api": 2, "id": "org.test.browse", "name": "B", "category": "Test", "params": [
+            {"id": "f", "name": "F", "type": "text", "browse": "File", "someday": true,
+             "filters": [{"name": "OpenEXR", "extensions": ["exr", ".CXR", "*.tif", "bad ext", 7]}, {"name": "none", "extensions": []}, "junk"]},
+            {"id": "d", "name": "D", "type": "text", "browse": "folder", "filters": [{"extensions": ["exr"]}]},
+            {"id": "x", "name": "X", "type": "text", "browse": 5, "filters": {"no": "array"}},
+            {"id": "y", "name": "Y", "type": "text", "browse": "anything"}
+        ]}))
+        .unwrap();
+        m.validate().unwrap();
+        let k = |i: usize| &m.params[i].kind;
+        assert_eq!(k(0).browse(), Some(Browse::File));
+        assert_eq!(k(0).file_filters(), vec![FileFilter { name: "OpenEXR".into(), extensions: vec!["exr".into(), "cxr".into(), "tif".into()] }]);
+        assert_eq!((k(1).browse(), k(1).file_filters()), (Some(Browse::Folder), vec![]), "a folder takes no filters");
+        assert_eq!((k(2).browse(), k(2).file_filters()), (None, vec![]));
+        assert_eq!(k(3).browse(), None);
+        let many: Vec<serde_json::Value> =
+            (0..40).map(|i| json!({"name": format!("n{i}"), "extensions": (0..50).map(|j| format!("e{j}")).collect::<Vec<_>>()})).collect();
+        let big = PluginParamKind::Text { default: String::new(), browse: Some(json!("file")), filters: Some(json!(many)) };
+        let f = big.file_filters();
+        assert!(f.len() <= MAX_FILTERS && f.iter().all(|f| f.extensions.len() <= MAX_FILTER_EXTENSIONS), "bounded");
     }
 
     #[test]

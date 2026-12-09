@@ -407,6 +407,18 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 o["pluginKind"] = json!("channel");
                 o["channel"] = json!({"layer": layer, "default": default});
             }
+            // A plug-in's text parameter with a browse button (`browse`, `filters` in its manifest).
+            if let GroupKind::Effect { effect } = &parent_group.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+                && let Some(q) = pl.manifest().params.iter().find(|q| q.id == p.match_id)
+                && let Some(b) = q.kind.browse()
+            {
+                o["browse"] = json!(match b {
+                    effectcraft_engine::effects::plugin::Browse::File => "file",
+                    effectcraft_engine::effects::plugin::Browse::Folder => "folder",
+                });
+                o["filters"] = json!(q.kind.file_filters().into_iter().map(|f| json!({"name": f.name, "extensions": f.extensions})).collect::<Vec<_>>());
+            }
             // Position with Separate Dimensions.
             o["separated"] = json!(node.match_id() == "position" && parent_group.match_id == "transform" && parent_group.get("positionX").is_some());
             o["separationFollower"] = json!(matches!(node.match_id(), "positionX" | "positionY" | "positionZ"));
