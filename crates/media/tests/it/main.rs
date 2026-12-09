@@ -7,6 +7,7 @@ mod exif_orientation;
 mod exr_golden;
 mod file_timecode;
 mod footage;
+mod layer_channel;
 mod open_in_place;
 mod tga;
 

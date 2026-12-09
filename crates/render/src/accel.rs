@@ -277,6 +277,23 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// OpenEXR layer `group` of footage layer `layer`'s source frame at the context time, as
+    /// [`effectcraft_raster::AuxChannels::layer_image`] maps it, in `layer`'s layer space (at
+    /// the channels' own resolution). The frame is the one the layer's own picture shows: the
+    /// source time is the layer's ([`EvalCtx::source_time`]: start, in point, stretch, Time
+    /// Remap) and the footage source picks the file as for the picture (frame rate, looping, a
+    /// missing sequence frame held). Only that group's channels are read. No masks or effects,
+    /// values as stored. `None` for other layers, footage without that group, or no frame.
+    pub fn layer_channel(&self, ctx: &EvalCtx, layer: &Layer, group: &str) -> Option<Buf> {
+        if !matches!(layer.source, LayerSource::Footage { .. }) {
+            return None;
+        }
+        let need = effectcraft_raster::channels3d::AuxNeed::Lookups(vec![effectcraft_raster::channels3d::AuxLookup::Layer(group.to_string())]);
+        let a = self.layer_aux_with(ctx, layer, &need)?;
+        let img = a.layer_image(group)?;
+        Some(Buf { img, offset: [0.0; 2], scale: a.scale })
+    }
+
     /// What the enabled effects of `layer` read of its auxiliary channels at the context time
     /// ([`effectcraft_effects::aux_needs`], #3271): the union of their lookups (none when no
     /// effect reads them).
