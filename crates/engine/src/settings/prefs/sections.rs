@@ -104,6 +104,8 @@ page!(Previews {
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
     fast_previews: bool = false,
+    /// Hold property readouts during preview; active controls still read live values.
+    freeze_property_values_during_playback: bool = false,
     /// `faster` or `moreAccurate`.
     zoom_quality: String = "moreAccurate".into(),
     show_gpu_info: bool = false,
@@ -128,6 +130,8 @@ page!(Appearance {
     brightness: f64 = 0.0,
     /// The size of the whole interface in percent (75–200), on top of the display's own scale.
     ui_scale: u32 = 100,
+    /// Open Quick Apply in a compact bar by the pointer.
+    quick_apply_at_pointer: bool = false,
     use_label_color_for_handles: bool = true,
     use_label_color_for_tabs: bool = true,
     cycle_mask_colors: bool = true,
@@ -172,6 +176,13 @@ page!(Import {
     unlabeled_alpha: String = "ask".into(),
     /// Default drag import as: `footage`, `comp`, `compLayerSizes`.
     drag_import_as: String = "footage".into(),
+    /// File ▸ Import ▸ File… and Multiple Files… open the system's file dialog (the sequence
+    /// options then ask after the pick) instead of EffectCraft's import file browser, which has
+    /// them below the file list. The web app always uses the browser's own picker.
+    system_file_dialog: bool = false,
+    /// The import file browser's Collapse Sequences option: each run of numbered stills lists as
+    /// one entry with its frame range.
+    collapse_sequences: bool = true,
 });
 
 page!(Export {

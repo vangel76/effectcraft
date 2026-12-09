@@ -28,6 +28,7 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
+mod command_budget;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
@@ -129,6 +130,56 @@ fn alpha_division_and_posterization_match_f32_rounding() {
             assert_eq!(q.to_bits(), got[0].to_bits(), "levels {levels}, pixel {i}, input {v:?}");
             assert_eq!((q * levels as f32).round(), got[1], "levels {levels}, pixel {i}, input {v:?}");
         }
+    }
+}
+
+#[test]
+fn near_max_straight_hdr_agrees_with_cpu_across_effect_families() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        let edge = [f32::MAX, f32::MAX.next_down(), f32::MAX.next_down().next_down()];
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = [0.75, 0.3][i % 2];
+            let v = edge[i % edge.len()];
+            *px = [v * a, -v * a, 0.125 * a, a];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.invert", vec![("channel", Value::Enum(3))]),
+        ("ec.channel.shiftchannels", vec![("takeRedFrom", Value::Enum(2))]),
+        ("ec.color.cctoner", vec![("blend", Value::Scalar(25.0))]),
+        // Sample both neighbours at the current pixel so the finite quotient is tested without
+        // asking the emboss arithmetic to subtract unrelated, very large straight colours.
+        ("ec.stylize.coloremboss", vec![("relief", Value::Scalar(0.0))]),
+    ] {
+        for DirectRender { scale, cpu, gpu } in direct_renders_on(id, &settings, false, source) {
+            for (backend, rendered) in [("CPU", &cpu), ("GPU", &gpu)] {
+                assert!(rendered.img.data.iter().flatten().all(|v| v.is_finite()), "{id} at {scale}: {backend} produced a non-finite pixel");
+            }
+            assert_eq!((cpu.offset, cpu.scale), (gpu.offset, gpu.scale), "{id} at {scale}: geometry");
+            let delta = diff(&cpu.img, &gpu.img, tolerance(BitDepth::Bpc32));
+            assert_eq!(delta.over, 0, "{id} at {scale}: worst difference {:?}", delta.worst);
+        }
+    }
+}
+
+/// The ordinary red lane lands exactly on a bin or threshold while the blue lane requires the HDR division path.
+#[test]
+fn mixed_hdr_keeps_ordinary_channel_rounding_in_arithmetic_and_threshold() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let alpha = [0.75, 0.3][i % 2];
+            *px = [alpha * 0.5, 0.0, alpha * f32::MAX.next_down(), alpha];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.arithmetic", vec![("operator", Value::Enum(0)), ("redValue", Value::Scalar(128.0))]),
+        ("ec.stylize.ccthresholdrgb", vec![("redThreshold", Value::Scalar(127.5))]),
+    ] {
+        effect_direct_on(id, &settings, false, source);
     }
 }
 
@@ -241,7 +292,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 /// `g`, or `None` (the GPU tests skip) when there is no GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`
 /// (as in `tests_init`): then a GPU that didn't start fails the test, with why.
-pub(crate) fn require_gpu<G>(tests: &str, g: Result<G, &String>) -> Option<G> {
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(tests: &str, g: Result<G, E>) -> Option<G> {
     match g {
         Ok(g) => Some(g),
         Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
@@ -649,8 +700,22 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
 
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
-pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) {
-    let Some(g) = gpu() else { return };
+pub(crate) struct DirectRender {
+    pub(crate) scale: f64,
+    pub(crate) cpu: effectcraft_effects::Buf,
+    pub(crate) gpu: effectcraft_effects::Buf,
+}
+
+pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<Image> {
+    effect_direct_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+pub(crate) fn direct_renders(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<DirectRender> {
+    direct_renders_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+pub(crate) fn direct_renders_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<DirectRender> {
+    let Some(g) = gpu() else { return vec![] };
     let spec = effectcraft_effects::find(id).unwrap();
     let size = [70.0, 44.0];
     let mut params =
@@ -658,22 +723,32 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
     for (k, v) in vals {
         params.values.insert(k.to_string(), v.clone());
     }
+    [1.0, 0.5]
+        .into_iter()
+        .map(|scale| {
+            let img = source((size[0] * scale) as u32, (size[1] * scale) as u32);
+            let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            let started = std::time::Instant::now();
+            let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
+                panic!(
+                    "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
+                    started.elapsed(),
+                    g.ctx.check_health(),
+                    g.ctx.unavailable_kernels(),
+                    g.ctx.transfer_stats()
+                )
+            });
+            DirectRender { scale, cpu, gpu }
+        })
+        .collect()
+}
+
+pub(crate) fn effect_direct_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<Image> {
     let expect_empty = id == "ec.distort.ccblobbylize" && vals.iter().any(|(k, v)| *k == "cutAway" && matches!(v, Value::Scalar(x) if *x == 100.0));
-    for scale in [1.0, 0.5] {
-        let img = pattern(7, (size[0] * scale) as u32, (size[1] * scale) as u32);
-        let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
-        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
-        let cpu = (spec.render)(&ctx(), buf.clone());
-        let started = std::time::Instant::now();
-        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
-            panic!(
-                "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
-                started.elapsed(),
-                g.ctx.check_health(),
-                g.ctx.unavailable_kernels(),
-                g.ctx.transfer_stats()
-            )
-        });
+    let mut outputs = vec![];
+    for DirectRender { scale, cpu, gpu: out } in direct_renders_on(id, vals, adjustment, source) {
         if expect_empty {
             assert!(out.img.data.iter().all(|p| p[3] == 0.0), "{id} {vals:?} adj {adjustment} scale {scale}: Cut Away 100 produced non-zero alpha");
         }
@@ -688,7 +763,9 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
             d.max,
             d.worst
         );
+        outputs.push(out.img);
     }
+    outputs
 }
 
 /// Effects whose GPU kernel reads the effect host (the original layer, other frames), which only
@@ -867,6 +944,14 @@ fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
     effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], true);
 }
 
+/// #3816: the GPU blur's box radii stay bounded for a sigma past what `i64` holds, as the CPU's do.
+#[test]
+fn gpu_box_radii_for_a_huge_sigma_match_cpu() {
+    for sigma in [10.0, 1e9, f64::INFINITY, f64::NAN] {
+        assert_eq!(effectcraft_raster::blur::box_radii(sigma, 3), effectcraft_effects::util::box_radii(sigma, 3), "sigma {sigma}");
+    }
+}
+
 #[test]
 fn gpu_effects_match_cpu() {
     // Sigma 3 px and up and even radii, so the half-scale pass stays on the GPU too (#1939).
@@ -964,6 +1049,9 @@ fn effect_chains_and_mixed_stacks() {
 
 #[test]
 fn registry_badges_match_the_gpu_implementation() {
+    for id in effectcraft_effects::gpu_ids::GROUPS.iter().copied().flatten() {
+        assert!(effectcraft_effects::registry().iter().any(|s| s.id == *id), "{id}: GPU id is not a registered effect");
+    }
     for s in effectcraft_effects::registry() {
         let implemented = crate::effects::supports(s.id);
         assert_eq!(s.gpu, implemented, "{}: registry gpu = {}, GPU implementation = {implemented}", s.id, s.gpu);
@@ -1118,9 +1206,11 @@ fn wgsl_float_literals_fit_f32() {
 fn devices_with_webgl2_limits_are_declined() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("WebGL2-limits adapter", made) else { return };
     let desc = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_webgl2_defaults(), ..Default::default() };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+    let made = pollster::block_on(adapter.request_device(&desc));
+    let Some((device, queue)) = require_gpu("WebGL2-limits device", made) else { return };
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
@@ -1221,7 +1311,7 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
 #[test]
 fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("invalid texture view", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let err = g.within_memory(|| rejected.create_view(&Default::default())).expect_err("the frame fails");
     assert!(matches!(&err, crate::FrameError::Validation(e) if e.contains("deliberately too wide")), "{err:?}");
@@ -1241,7 +1331,7 @@ fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
 #[test]
 fn a_failed_frame_returns_no_texture_to_the_pool() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("failed frame textures", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let earlier = g.within_memory(|| crate::context::Enc::new(&g.ctx).image(48, 16)).expect("an earlier frame");
     let mut other = crate::context::Enc::new(&g.ctx);
@@ -1267,7 +1357,8 @@ fn a_failed_frame_returns_no_texture_to_the_pool() {
 fn a_failed_buffer_allocation_is_an_error_not_a_panic() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("failed buffer allocation", made) else { return };
     let required_limits =
         wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, max_uniform_buffer_binding_size: 4096, ..Default::default() };
     let desc = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
@@ -1378,7 +1469,7 @@ fn effect_kernels_build_on_first_use() {
 fn glow_constants_match_the_cpu() {
     use effectcraft_effects::{GLOW_GAIN, GLOW_KNEE};
     let kernels = include_str!("shaders/kernels.wgsl");
-    let want = format!("max({GLOW_GAIN:?} * (px.xyz / a - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
+    let want = format!("max({GLOW_GAIN:?} * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
     assert!(kernels.contains(&want), "Glow's bright pass in kernels.wgsl is not `{want}`");
 }
 
@@ -1426,6 +1517,8 @@ fn shader_constants_match_the_cpu() {
         kernels.contains(&format!("powz(abs(c[i]), {gamma})")) && kernels.contains(&format!("1.0 / {gamma})")),
         "Exposure's power in kernels.wgsl is not {gamma}"
     );
+    let lattice_max = kernels.lines().find_map(|line| line.strip_prefix("const LATTICE_COORDINATE_MAX: f32 = ")?.strip_suffix(';')?.parse::<f32>().ok());
+    assert_eq!(lattice_max, Some(effectcraft_effects::LATTICE_COORDINATE_MAX), "LATTICE_COORDINATE_MAX in kernels.wgsl is not the CPU bound");
 }
 
 /// A layer whose bounds change every frame reads back at a new size each time: the staging
@@ -1798,7 +1891,7 @@ fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
 /// see the budget nor add to what the pool keeps.
 fn private_gpu(budget: usize) -> Option<Gpu> {
     gpu()?;
-    let g = Gpu::headless()?;
+    let g = require_gpu("private gpu", Gpu::try_headless())?;
     g.context().set_pool_budget(budget);
     Some(g)
 }
@@ -2276,3 +2369,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;

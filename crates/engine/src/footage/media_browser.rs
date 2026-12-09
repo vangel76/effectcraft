@@ -73,9 +73,42 @@ impl Browser for FsBrowser {
     fn home(&self) -> String {
         home()
     }
+    /// Home, then on Windows each drive that is there (`C:\`, `D:\`…), so the folders of
+    /// another drive are a click away.
+    fn places(&self) -> Vec<(String, String)> {
+        let mut places = vec![("Home".to_string(), home())];
+        places.extend(drives());
+        places
+    }
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         list(dir, importable_only)
     }
+}
+
+/// The drive roots on Windows (`("C:", "C:\\")`…; none elsewhere). Looking at a drive can wait
+/// on a disconnected network drive or an empty disc drive, and the places are drawn every frame,
+/// so the list is kept and looked at again at most every ten seconds.
+fn drives() -> Vec<(String, String)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static KEPT: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    if !cfg!(windows) {
+        return vec![];
+    }
+    let Ok(mut kept) = KEPT.lock() else { return vec![] };
+    if let Some((at, list)) = kept.as_ref()
+        && at.elapsed() < Duration::from_secs(10)
+    {
+        return list.clone();
+    }
+    let list: Vec<(String, String)> = ('C'..='Z')
+        .filter_map(|letter| {
+            let root = format!("{letter}:\\");
+            std::path::Path::new(&root).is_dir().then(|| (format!("{letter}:"), root))
+        })
+        .collect();
+    *kept = Some((Instant::now(), list.clone()));
+    list
 }
 
 impl crate::Session {
@@ -280,6 +313,64 @@ pub fn list(dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         .collect();
     sort_entries(&mut out);
     Ok(out)
+}
+
+/// One row of a folder listing with Collapse Sequences on: an [`Entry`], or a run of numbered
+/// stills shown as one entry (`files` holds them in frame order; a lone file or a folder has
+/// just its own path).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub entry: Entry,
+    pub files: Vec<String>,
+}
+
+impl Row {
+    /// Whether the row stands for an image sequence (two files or more).
+    pub fn is_sequence(&self) -> bool {
+        self.files.len() > 1
+    }
+
+    /// The row for the agents' listing: the entry, plus for a sequence its file count, first and
+    /// last frame number and the frame numbers missing from it (`[from, to]` ranges).
+    pub fn to_json(&self) -> Value {
+        let mut v = serde_json::to_value(&self.entry).unwrap_or(Value::Null);
+        if self.is_sequence() {
+            use effectcraft_project::sequence::{frame_number, missing_frame_ranges};
+            let frame = |p: Option<&String>| p.and_then(|p| frame_number(p));
+            let missing: Vec<[i64; 2]> = missing_frame_ranges(&self.files).into_iter().map(|(a, b)| [a, b]).collect();
+            v["sequence"] = json!({
+                "files": self.files.len(),
+                "firstFrame": frame(self.files.first()),
+                "lastFrame": frame(self.files.last()),
+                "missingFrames": missing,
+                "paths": self.files,
+            });
+        }
+        v
+    }
+}
+
+/// A listing with each run of numbered stills folded into one row named like the Project panel
+/// names its sequence (`shot_[0500-0650].exr`), its size the run's total and its date the
+/// newest; folders and other files stay rows of their own, in the listing's order.
+pub fn collapse(entries: Vec<Entry>) -> Vec<Row> {
+    let paths: Vec<String> = entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
+    let mut by_path: std::collections::HashMap<String, Entry> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.path.clone(), e.clone())).collect();
+    let mut rows: Vec<Row> = entries.into_iter().filter(|e| e.is_dir).map(|e| Row { files: vec![e.path.clone()], entry: e }).collect();
+    for files in crate::sequence::collapse_runs(&paths) {
+        let Some(first) = files.first().and_then(|f| by_path.get(f)).cloned() else { continue };
+        let entry = if files.len() > 1 {
+            let mut e = first;
+            e.name = effectcraft_project::sequence::sequence_name(&files).unwrap_or(e.name);
+            e.size = files.iter().filter_map(|f| by_path.get(f)).map(|f| f.size).fold(0, u64::saturating_add);
+            e.modified = files.iter().filter_map(|f| by_path.get(f)?.modified).max();
+            e
+        } else {
+            by_path.remove(&first.path).unwrap_or(first)
+        };
+        rows.push(Row { entry, files });
+    }
+    rows
 }
 
 /// The parent folder of `dir`.

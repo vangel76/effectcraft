@@ -1126,6 +1126,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.clip_is_keys = false;
     let n = groups.len();
     s.state.effect_clipboard = groups;
+    s.state.effect_clipboard_cleared_layer_references = 0;
     Ok(json!({"effects": n}))
 }
 
@@ -1151,6 +1152,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("effect.paste", "select a layer to paste effects onto"));
     }
+    let cleared_layer_references = s.state.effect_clipboard_cleared_layer_references;
     let sel = selected_effects(s);
     let cti = s.time_of(cid);
     let label = if clip.len() == 1 { format!("Paste {}", clip[0].name) } else { "Paste Effects".to_string() };
@@ -1187,6 +1189,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = new_sel;
         Ok(out)
     })?;
+    if cleared_layer_references > 0 {
+        s.toast("Pasted effects. Select new layers for inputs that are no longer available.");
+        return Ok(json!({"effects": uids, "clearedLayerReferences": cleared_layer_references}));
+    }
     Ok(json!({"effects": uids}))
 }
 
