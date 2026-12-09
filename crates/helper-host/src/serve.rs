@@ -16,7 +16,9 @@ use std::sync::Arc;
 use effectcraft_effects::plugin::{ButtonAnswer, ButtonPress, EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginParams};
 
 use crate::frames::Exchange;
-use crate::protocol::{FEATURE_MASKS, FEATURE_PARAM_CHANGED, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line};
+use crate::protocol::{
+    FEATURE_LAYER_CHANNEL, FEATURE_MASKS, FEATURE_PARAM_CHANGED, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line,
+};
 use effectcraft_effects::MaskPath;
 
 /// How deep nested renders may go.
@@ -80,7 +82,7 @@ pub fn serve(provider: &mut dyn Provider) -> Result<(), String> {
 
 /// [`serve`] on any reader / writer.
 pub fn serve_io(provider: &mut dyn Provider, input: impl BufRead, output: impl Write) -> Result<(), String> {
-    let mut s = Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, effects: HashMap::new(), depth: 0 };
+    let mut s = Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, effects: HashMap::new(), depth: 0, host_features: vec![] };
     loop {
         let Some(req) = s.next_request()? else { return Ok(()) };
         if matches!(req, Request::Shutdown) {
@@ -97,6 +99,9 @@ struct Server<'p> {
     exchange: Option<Exchange>,
     effects: HashMap<String, Arc<dyn EffectPlugin>>,
     depth: u32,
+    /// What EffectCraft announced in its `hello`: callbacks of extensions it doesn't list are
+    /// not asked (an older EffectCraft would take them for a broken reply).
+    host_features: Vec<String>,
 }
 
 impl Server<'_> {
@@ -153,6 +158,7 @@ impl Server<'_> {
                     Err(e) => return self.send(&Reply::Error { message: format!("can't open the frame exchange file: {e}") }),
                 }
                 self.provider.hello(&features);
+                self.host_features = features;
                 let (name, helper_version, loads) = (self.provider.name(), self.provider.version(), self.provider.loads());
                 let max_processes = Some(self.provider.max_processes()).filter(|n| *n > 1).map(serde_json::Value::from);
                 let features = Some(self.provider.features()).filter(|f| !f.is_empty()).map(|f| serde_json::json!(f));
@@ -276,6 +282,13 @@ impl PluginHost for Callbacks<'_, '_> {
     }
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
         self.server.try_borrow_mut().ok()?.image(&Reply::LayerInput { param: param_id.to_string(), time: layer_time })
+    }
+    fn layer_channel(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
+        let mut server = self.server.try_borrow_mut().ok()?;
+        if !server.host_features.iter().any(|f| f == FEATURE_LAYER_CHANNEL) {
+            return None;
+        }
+        server.image(&Reply::LayerChannel { param: param_id.to_string(), time: layer_time })
     }
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
         match self.server.try_borrow_mut().ok()?.ask(&Reply::ParamsAt { time: layer_time }) {

@@ -37,6 +37,13 @@ pub fn declares_channels(effect: &str) -> bool {
     DECLARED.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| m.contains_key(effect))
 }
 
+/// Whether parameter `param` of effect `effect` is one of its channel parameters
+/// ([`declare_channel_params`]): like the 3D Channel effects' channel pickers it can't be
+/// animated, since what a frame reads is declared from its value before it renders.
+pub fn is_channel_param(effect: &str, param: &str) -> bool {
+    DECLARED.read().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|m| m.get(effect)).is_some_and(|pairs| pairs.iter().any(|(c, _)| c == param))
+}
+
 /// What effect `effect` with parameter values `params` reads through its channel parameters
 /// ([`declare_channel_params`]): (chosen layer id, OpenEXR layer name) pairs, once each. A
 /// channel parameter without a name or whose layer parameter has no layer reads nothing.

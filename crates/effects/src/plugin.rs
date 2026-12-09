@@ -122,6 +122,16 @@ pub enum PluginParamKind {
     /// effect instance. Pressing it asks the plug-in ([`EffectPlugin::button`]), which may answer
     /// with parameter values to set.
     Button,
+    /// API 2, effect helpers only: the name of an OpenEXR layer (channel group: `albedo`,
+    /// `normals`, ...) of the footage shown by the layer chosen in Layer parameter `layer` of
+    /// the same effect, read with [`PluginHost::layer_channel`]. Stored by name as a string (one
+    /// entry of [`PluginParams::texts`], no slot in the flattened values); `default` is the
+    /// name it starts with (empty: none).
+    Channel {
+        layer: String,
+        #[serde(default)]
+        default: String,
+    },
 }
 
 fn hundred() -> f64 {
@@ -144,7 +154,7 @@ impl PluginParamKind {
             PluginParamKind::Point { .. } => 2,
             PluginParamKind::Point3 { .. } => 3,
             PluginParamKind::Color { .. } => 4,
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => 0,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. } | PluginParamKind::Button => 0,
             PluginParamKind::Slider { .. }
             | PluginParamKind::Angle { .. }
             | PluginParamKind::Checkbox { .. }
@@ -155,7 +165,7 @@ impl PluginParamKind {
     /// Whether the parameter holds a string (it flattens to no `f64`s but one entry of
     /// [`PluginParams::texts`]).
     pub fn is_text(&self) -> bool {
-        matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
+        matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. })
     }
     /// The manifest's name of the kind (`slider`, `button`, ...).
     pub fn type_name(&self) -> &'static str {
@@ -171,6 +181,7 @@ impl PluginParamKind {
             PluginParamKind::Text { .. } => "text",
             PluginParamKind::Hidden { .. } => "hidden",
             PluginParamKind::Button => "button",
+            PluginParamKind::Channel { .. } => "channel",
         }
     }
     /// Whether the parameter is a push button ([`PluginParamKind::Button`]): no value, no
@@ -182,7 +193,12 @@ impl PluginParamKind {
     pub fn needs_v2(&self) -> bool {
         matches!(
             self,
-            PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button
+            PluginParamKind::Point3 { .. }
+                | PluginParamKind::Layer
+                | PluginParamKind::Text { .. }
+                | PluginParamKind::Hidden { .. }
+                | PluginParamKind::Button
+                | PluginParamKind::Channel { .. }
         )
     }
 }
@@ -256,7 +272,12 @@ impl PluginManifest {
             {
                 return Err(format!("plug-in `{}`: point3 `{}` needs a finite default", self.id, p.id));
             }
-            if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } = &p.kind
+            if let PluginParamKind::Channel { layer, .. } = &p.kind
+                && !self.params.iter().any(|q| q.id == *layer && matches!(q.kind, PluginParamKind::Layer))
+            {
+                return Err(format!("plug-in `{}`: channel `{}` needs `layer` to name a layer parameter of the effect", self.id, p.id));
+            }
+            if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } = &p.kind
                 && default.len() > MAX_TEXT
             {
                 return Err(format!("plug-in `{}`: the default of `{}` is longer than {MAX_TEXT} bytes", self.id, p.id));
@@ -366,6 +387,18 @@ pub trait PluginHost {
     /// that layer's pixels (centred when the layers differ in size); a text layer adds its glyph
     /// outlines. `None` when unset or unavailable.
     fn layer_masks(&self, _param_id: &str, _layer_time: f64) -> Option<Vec<crate::MaskPath>> {
+        None
+    }
+    /// The channel group chosen in channel parameter `param_id` ([`PluginParamKind::Channel`])
+    /// of the footage the layer in its Layer parameter shows, at **layer time** `layer_time`:
+    /// the source frame that layer's own picture shows then (its start, in point, time stretch,
+    /// time remapping and footage interpretation applied), none of its masks or effects, the
+    /// group's channels mapped into RGBA (1 channel → R, G, B; 2 → R, G with B = 0; 3 → R, G, B;
+    /// 4 → R, G, B, A; alpha 1 without a fourth), values as stored (linear, not premultiplied,
+    /// not clamped), resampled into this frame's grid as [`PluginHost::layer_input`] places that
+    /// layer (box filtered where the grid is coarser). `None` when no group or layer is chosen,
+    /// the layer is not footage or its footage has no such group.
+    fn layer_channel(&self, _param_id: &str, _layer_time: f64) -> Option<PluginImage> {
         None
     }
 }
@@ -500,7 +533,7 @@ pub fn param_values(m: &PluginManifest, params: &Params) -> serde_json::Map<Stri
                 None => *default,
             }),
             PluginParamKind::Layer => json!(v.and_then(Value::as_layer)),
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => continue,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. } | PluginParamKind::Button => continue,
         };
         out.insert(p.id.clone(), j);
     }
@@ -580,7 +613,7 @@ fn checked_value(m: &PluginManifest, p: &PluginParam, j: &serde_json::Value, tex
                 _ => None,
             },
         },
-        PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => match j.as_str() {
+        PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. } => match j.as_str() {
             Some(s) if s.len() <= *text_left => {
                 *text_left -= s.len();
                 Some(json!(s))
@@ -804,6 +837,8 @@ fn param_spec(p: &PluginParam) -> Option<ParamSpec> {
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
         PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
+        // (a channel group's name; Effect Controls shows the footage's groups in a popup)
+        PluginParamKind::Channel { default, .. } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Button => return None,
     };
     Some(ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui })
@@ -830,6 +865,17 @@ pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectS
         ANY_NOTIFY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     SLOTS[slot].set(plugin).map_err(|_| "plug-in slot taken".to_string())?;
+    // Channel parameters say which footage channels the effect reads, before frames render, so
+    // only those are decoded.
+    let channels: Vec<(String, String)> = m
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            PluginParamKind::Channel { layer, .. } => Some((p.id.clone(), layer.clone())),
+            _ => None,
+        })
+        .collect();
+    crate::layer_channel::declare_channel_params(&m.id, channels);
     let spec: &'static EffectSpec = Box::leak(Box::new(EffectSpec {
         id: leak(&m.id),
         name: leak(&m.name),
@@ -936,7 +982,7 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
             PluginParamKind::Popup { .. } => out.push(v.map(Value::as_enum).unwrap_or(0) as f64),
             PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
             // (a button has no value: it takes no slot)
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => {}
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Channel { .. } | PluginParamKind::Button => {}
             PluginParamKind::Slider { .. } | PluginParamKind::Angle { .. } => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
         }
     }
@@ -948,10 +994,12 @@ pub fn flatten_texts(m: &PluginManifest, params: &Params) -> Vec<String> {
     m.params
         .iter()
         .filter_map(|p| match &p.kind {
-            PluginParamKind::Text { default } | PluginParamKind::Hidden { default } => Some(match params.get(&p.id) {
-                Some(Value::Str(s)) => s.clone(),
-                _ => default.clone(),
-            }),
+            PluginParamKind::Text { default } | PluginParamKind::Hidden { default } | PluginParamKind::Channel { default, .. } => {
+                Some(match params.get(&p.id) {
+                    Some(Value::Str(s)) => s.clone(),
+                    _ => default.clone(),
+                })
+            }
             _ => None,
         })
         .collect()
@@ -1019,6 +1067,20 @@ impl PluginHost for RenderHost<'_, '_> {
     fn masks(&self) -> Vec<crate::MaskPath> {
         let Some(host) = self.ctx.env.host else { return vec![] };
         masks_to_buffer(host.mask_paths(), [0.0; 2], self.offset, self.scale)
+    }
+
+    fn layer_channel(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
+        let p = self.manifest.params.iter().find(|p| p.id == param_id)?;
+        let PluginParamKind::Channel { layer, .. } = &p.kind else { return None };
+        let group = match self.ctx.params.get(param_id)? {
+            Value::Str(s) => s.trim(),
+            _ => return None,
+        };
+        if group.is_empty() {
+            return None;
+        }
+        let img = crate::layer_channel::layer_channel_image(self.ctx, &self.grid(), layer, group, layer_time)?;
+        Some(PluginImage { width: img.width, height: img.height, pixels: img.data, origin: self.offset, scale: self.scale })
     }
 
     fn layer_masks(&self, param_id: &str, layer_time: f64) -> Option<Vec<crate::MaskPath>> {
@@ -1190,6 +1252,32 @@ mod button_tests {
         let spec = register_plugin(Arc::new(Inert(man))).unwrap();
         assert!(spec.params.iter().all(|p| p.id != "go" && p.id != "end"));
         assert_eq!(spec.params.len(), 3);
+    }
+
+    #[test]
+    fn a_channel_takes_a_text_entry_and_no_slot() {
+        let man: PluginManifest = serde_json::from_value(json!({"api": 2, "id": "org.test.channel.slots", "name": "Channels", "category": "Test", "params": [
+            {"id": "a", "name": "A", "type": "slider", "default": 1},
+            {"id": "src", "name": "Passes", "type": "layer"},
+            {"id": "albedo", "name": "Albedo", "type": "channel", "layer": "src", "default": "diffuse"},
+            {"id": "b", "name": "B", "type": "slider", "default": 2},
+            {"id": "t", "name": "T", "type": "text", "default": "x"}
+        ]}))
+        .unwrap();
+        man.validate().unwrap();
+        let mut params = Params::default();
+        params.values.insert("a".into(), Value::Scalar(3.0));
+        params.values.insert("b".into(), Value::Scalar(4.0));
+        let flat = flatten_params(&man, &params, [0.0; 2], 1.0);
+        let texts = flatten_texts(&man, &params);
+        assert_eq!(flat, vec![3.0, -1.0, 4.0], "the channel takes no slot");
+        assert_eq!(texts, vec!["diffuse".to_string(), "x".to_string()], "it is a text, in declaration order");
+        let pp = PluginParams { manifest: &man, flat: &flat, texts: &texts };
+        assert_eq!((pp.f("b"), pp.text("albedo"), pp.text("t")), (4.0, "diffuse", "x"));
+        // `layer` must name a layer parameter of the effect.
+        let mut bad = man.clone();
+        bad.params[2].kind = PluginParamKind::Channel { layer: "a".into(), default: String::new() };
+        assert!(bad.validate().is_err());
     }
 
     #[test]

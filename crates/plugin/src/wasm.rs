@@ -140,7 +140,7 @@ impl WasmPlugin {
         manifest.validate()?;
         if let Some(p) = manifest.params.iter().find(|p| p.kind.needs_v2()) {
             return Err(format!(
-                "parameter `{}` ({}): WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text, hidden or button: a WebAssembly plug-in can't answer a button)",
+                "parameter `{}` ({}): WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text, hidden, button or channel: a WebAssembly plug-in can't answer a button or read footage channels)",
                 p.id,
                 p.kind.type_name()
             ));

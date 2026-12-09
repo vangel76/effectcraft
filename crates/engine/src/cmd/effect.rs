@@ -28,6 +28,12 @@ fn plugins_list(s: &mut Session, _: &Value) -> Result<Value> {
                 "params": spec.params.iter().map(|p| p.id).collect::<Vec<_>>(),
                 // Button parameters: no properties, pressed with `effect.pluginButton`.
                 "buttons": m.as_ref().map(|m| m.params.iter().filter(|q| q.kind.is_button()).map(|q| json!({"id": q.id, "name": q.name})).collect::<Vec<_>>()),
+                // Channel parameters: the name of a channel group of the footage of the layer in
+                // their layer parameter.
+                "channels": m.as_ref().map(|m| m.params.iter().filter_map(|q| match &q.kind {
+                    plugin::PluginParamKind::Channel { layer, default } => Some(json!({"id": q.id, "name": q.name, "layer": layer, "default": default})),
+                    _ => None,
+                }).collect::<Vec<_>>()),
             })
         })
         .collect();
@@ -1447,7 +1453,7 @@ pub fn specs() -> Vec<CommandSpec> {
         crate::query!(
             "effect.plugins.list",
             "List Effect Plug-ins",
-            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, buttons: [{id, name}], error}]}",
+            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, buttons: [{id, name}], channels: [{id, name, layer, default}], error}]}",
             plugins_list
         ),
         cmd!(

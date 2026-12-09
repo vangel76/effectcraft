@@ -153,7 +153,8 @@ pub enum Request {
     /// Render → callbacks ([`Reply::InputAt`], ...) answered with [`Request::Image`] /
     /// [`Request::Params`], then [`Reply::Done`] or [`Reply::Error`].
     Render(RenderRequest),
-    /// The answer to [`Reply::InputAt`] / [`Reply::LayerInput`]: the image, or `None`.
+    /// The answer to [`Reply::InputAt`] / [`Reply::LayerInput`] / [`Reply::LayerChannel`]: the
+    /// image, or `None`.
     Image { image: Option<ImageRef> },
     /// The answer to [`Reply::ParamsAt`]: flattened values and texts, or `None`.
     Params { values: Option<(Vec<f64>, Vec<String>)> },
@@ -254,8 +255,12 @@ pub const FEATURE_MASKS: &str = "masks";
 /// of type `button`.
 pub const FEATURE_BUTTON: &str = "button";
 
+/// The `hello` feature of an EffectCraft that knows manifest parameters of type `channel` and
+/// answers [`Reply::LayerChannel`].
+pub const FEATURE_LAYER_CHANNEL: &str = "layer_channel";
+
 /// What this EffectCraft announces in its [`Request::Hello`] (`features`).
-pub const HOST_FEATURES: [&str; 1] = [FEATURE_BUTTON];
+pub const HOST_FEATURES: [&str; 2] = [FEATURE_BUTTON, FEATURE_LAYER_CHANNEL];
 
 /// The feature names in a helper's `hello` (`features`): the strings of an array, at most 64,
 /// each at most 64 bytes; anything else is ignored.
@@ -306,6 +311,14 @@ pub enum Reply {
     },
     /// During a render: the layer chosen in a layer parameter, at a layer time.
     LayerInput {
+        param: String,
+        time: f64,
+    },
+    /// During a render: channel group chosen in channel parameter `param` (manifest type
+    /// `channel`) of the footage of the layer in its layer parameter, at a layer time → the usual
+    /// [`Request::Image`] (see [`effectcraft_effects::plugin::PluginHost::layer_channel`]). Only
+    /// from helpers spoken to by an EffectCraft that lists [`FEATURE_LAYER_CHANNEL`].
+    LayerChannel {
         param: String,
         time: f64,
     },

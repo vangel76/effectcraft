@@ -397,6 +397,16 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 ParamUi::Pixels | ParamUi::Point | ParamUi::Point3 => "pixels",
                 _ => "",
             });
+            // A plug-in's channel parameter: the name of a channel group of the footage of the
+            // layer in its layer parameter.
+            if let GroupKind::Effect { effect } = &parent_group.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+                && let Some(effectcraft_engine::effects::plugin::PluginParamKind::Channel { layer, default }) =
+                    pl.manifest().params.iter().find(|q| q.id == p.match_id).map(|q| &q.kind)
+            {
+                o["pluginKind"] = json!("channel");
+                o["channel"] = json!({"layer": layer, "default": default});
+            }
             // Position with Separate Dimensions.
             o["separated"] = json!(node.match_id() == "position" && parent_group.match_id == "transform" && parent_group.get("positionX").is_some());
             o["separationFollower"] = json!(matches!(node.match_id(), "positionX" | "positionY" | "positionZ"));

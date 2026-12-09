@@ -64,7 +64,7 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"hello","version":1,"frames":"<path>","features":["button"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
+| `{"op":"hello","version":1,"frames":"<path>","features":["button","layer_channel"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
 | `{"op":"describe"}` | `{"op":"effects","effects":[{"manifest":{…},"padding":true,"notify_params":["p114"],"masks":true}],"errors":["…"]}` | `manifest` is a [plug-in API 2 manifest](plugins.md#plug-in-api-2-native-plug-ins) (id, name, category, params). `padding: true` means EffectCraft asks `padding` before each render. `notify_params` (optional): see [Parameter changes](#parameter-changes). `masks: true` (optional): see [Masks](#masks). |
 | `{"op":"load","path":"…"}` | `effects` (only the new ones) or `error` | A file or folder the user picked. Replayed after a restart. |
 | `{"op":"padding","effect":"…","instance":7,"time":1.0,"scale":1.0,"layer_size":[w,h],"flat":[…],"texts":[…]}` | `{"op":"padding","pixels":3}` | Transparent pixels to add on each side before the render (at most 4096). With [masks](#masks), also `"masks":[…]`. |
@@ -83,6 +83,7 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 | `{"op":"layer_input","param":"<layer param id>","time":t}` | `image`: that layer at layer time `t` with effects and masks, resampled into this frame's grid. |
 | `{"op":"params_at","time":t}` | `{"op":"params","values":[[flat…],[texts…]]\|null}` |
 | `{"op":"layer_masks","param":"<layer param id>","time":t}` | `{"op":"masks","masks":[…]\|null}`: the masks of that layer at layer time `t`, see [Masks](#masks). |
+| `{"op":"layer_channel","param":"<channel param id>","time":t}` | `image`: the chosen channel group of that parameter's footage layer, see [Footage channels](#footage-channels). |
 
 While a helper waits for an answer, EffectCraft may send another `render` (or `padding`). This
 happens when producing the answer needs an effect of the same helper: for example, motion blur
@@ -98,7 +99,7 @@ EffectCraft uses an extension only with helpers that list it, so a helper withou
 with an empty list) is spoken to exactly as described above; the protocol version stays 1.
 Entries EffectCraft doesn't know are ignored, as is anything that isn't an array of strings.
 
-EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button"]`.
+EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button", "layer_channel"]`.
 Some extensions add manifest parameter types, and a manifest with a type EffectCraft doesn't know
 fails as a whole. A helper should therefore offer such parameters only when EffectCraft lists
 the extension; an older EffectCraft sends no `features`, and then the helper describes its
@@ -109,6 +110,7 @@ effects without them. Helpers that don't read the field are unaffected (they ign
 | `param_changed` | helper | [Parameter changes](#parameter-changes): `notify_params` in `describe` / `load`, the `param_changed` request and the `set_params` reply. |
 | `masks` | helper | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
 | `button` | EffectCraft | [Buttons](#buttons): the manifest parameter type `button`, the `button` request, its `set_params` / `done` reply. |
+| `layer_channel` | EffectCraft | [Footage channels](#footage-channels): the manifest parameter type `channel` and the `layer_channel` callback. |
 
 ### Parameter changes
 
@@ -210,6 +212,51 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
 
 Rust helpers built on `serve` read EffectCraft's features with `Provider::hello` and answer
 presses with `EffectPlugin::button` of their effects.
+
+### Footage channels
+
+An effect that needs render passes of the same frame as its input (albedo and normals for a
+denoiser, say) can read them from a multi-layer OpenEXR footage layer the user picks. A helper
+offers this only when EffectCraft's `hello` lists `layer_channel`; without it, keep a fallback
+(a file path parameter).
+
+- **Manifest.** A `channel` parameter belongs to a `layer` parameter of the same effect:
+
+  ```json
+  {"id": "auxLayer", "name": "Render Passes Layer", "type": "layer"},
+  {"id": "albedo", "name": "Albedo Channel", "type": "channel", "layer": "auxLayer", "default": "VisibleDiffuse"},
+  {"id": "normals", "name": "Normal Channel", "type": "channel", "layer": "auxLayer", "default": "OptixNormals"}
+  ```
+
+  `layer` must name a `layer` parameter of the manifest (otherwise the manifest is refused);
+  several channel parameters may share one. The value is the **name** of a channel group (an
+  OpenEXR layer or part: `VisibleDiffuse`, `OptixNormals`, ...), a string: it takes no slot in
+  `flat` and one entry in `texts`, in declaration order with the text and hidden parameters.
+  `default` is the name it starts with (empty: none). It can't be animated: what a frame reads
+  is declared from it before the frame renders, so only those channels are decoded. Effect
+  Controls shows a popup of the groups of the chosen layer's footage, then None; a stored name
+  that footage doesn't have shows as missing and is kept. WebAssembly plug-ins can't have it.
+- **Callback.** During a render, `{"op":"layer_channel","param":"albedo","time":t}` is answered
+  with the usual `{"op":"image","image":<image ref>|null}`: that group of the **source frame**
+  the chosen layer shows at layer time `t` (of the effect's own layer, converted to comp time as
+  for `layer_input`). The layer's start, in point, time stretch, time remapping and footage
+  interpretation (frame rate, the held frame for a missing sequence frame) apply exactly as for
+  its own picture, so the helper never guesses the frame. None of that layer's effects or masks
+  apply: these are data passes.
+- **Channels into RGBA.** The group's channels are ordered by name, R G B A (or red green blue
+  alpha, X Y Z, U V), then the rest in stored order, and mapped: 1 channel → R, G and B; 2 → R and
+  G (B = 0); 3 → R, G, B; 4 or more → R, G, B, A (the first four). Alpha is 1 when there is no
+  fourth channel. Values are raw linear floats as stored: no colour management, no
+  premultiplication, no clamping.
+- **Grid.** The image is resampled into the render's frame like `layer_input` (same size, origin
+  and scale, centred when the layers differ in size, so reduced-resolution previews work), with a
+  box filter where the frame is coarser than the channels (a guide pass stays a local average).
+  Outside the footage the pixels are 0.
+- **`null`** when no group or no layer is chosen, the layer isn't footage (a solid, a precomp),
+  or its footage has no such group.
+
+Rust helpers built on `serve` read it with `PluginHost::layer_channel`; `serve` asks only an
+EffectCraft that announced `layer_channel` (otherwise the answer is `None`).
 
 ### Masks
 

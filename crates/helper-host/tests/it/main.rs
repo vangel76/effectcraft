@@ -71,6 +71,9 @@ enum Kind {
     Masks,
     /// Button checks: answers its buttons (see [`button_answer`]).
     Buttons,
+    /// Channel checks: fills the frame with the middle pixel of `layer_channel("ch")` at the
+    /// render time, -1 when there is none.
+    Channel,
 }
 
 /// What [`Kind::Buttons`] answers a press of: `load`, its label set to what it was told (flat
@@ -199,6 +202,10 @@ impl EffectPlugin for Fake {
                 IN_ASK.store(false, Ordering::SeqCst);
             }
             Kind::Preset | Kind::Buttons => {}
+            Kind::Channel => {
+                let px = host.layer_channel("ch", host.time()).and_then(|i| i.pixels.get(i.pixels.len() / 2).copied()).unwrap_or([-1.0; 4]);
+                frame.pixels.iter_mut().for_each(|p| *p = px);
+            }
             Kind::Masks => {
                 for (px, v) in frame.pixels.iter_mut().zip(mask_pixels(host)) {
                     *px = v;
@@ -461,7 +468,8 @@ fn button(id: &str) -> PluginParam {
 
 /// The fake helper of the button checks (`EC_FAKE_MODE` `button`): `org.test.button.load` has
 /// amount, buttons `load`, `noop` and `fail` (only when EffectCraft announced `button` in its
-/// `hello`), slider `gain` and text `label`.
+/// `hello`), slider `gain` and text `label`; `org.test.button.channel` (only when it announced
+/// `layer_channel`) reads channel parameter `ch` while it renders ([`Kind::Channel`]).
 #[derive(Default)]
 struct ButtonProvider {
     host: Vec<String>,
@@ -486,7 +494,18 @@ impl Provider for ButtonProvider {
             kind: PluginParamKind::Slider { default: 2.0, min: 0.0, max: 4.0, slider_min: None, slider_max: None, decimals: 2, integer: false },
         });
         params.push(PluginParam { id: "label".into(), name: "Label".into(), group: String::new(), kind: PluginParamKind::Text { default: "x".into() } });
-        (vec![Arc::new(Fake::new(manifest("org.test.button.load", params), Kind::Buttons))], vec![])
+        let mut v: Vec<Arc<dyn EffectPlugin>> = vec![Arc::new(Fake::new(manifest("org.test.button.load", params), Kind::Buttons))];
+        if self.host.iter().any(|f| f == effectcraft_helper_host::protocol::FEATURE_LAYER_CHANNEL) {
+            let src = PluginParam { id: "src".into(), name: "Passes".into(), group: String::new(), kind: PluginParamKind::Layer };
+            let ch = PluginParam {
+                id: "ch".into(),
+                name: "Albedo".into(),
+                group: String::new(),
+                kind: PluginParamKind::Channel { layer: "src".into(), default: "albedo".into() },
+            };
+            v.push(Arc::new(Fake::new(manifest("org.test.button.channel", vec![src, ch]), Kind::Channel)));
+        }
+        (v, vec![])
     }
 }
 
@@ -543,6 +562,41 @@ fn press(param: &str) -> ButtonPress {
     ButtonPress { param: param.into(), instance_key: 7, time: 1.5, layer_size: [300.0, 200.0], flat: vec![0.5, 2.0], texts: vec!["x".into()], frame_rate: 25.0 }
 }
 
+/// A render's host whose channel parameter `ch` holds a 2x2 image of `(v, 2v, 0, 1)` (or none).
+struct ChannelHost(Option<f32>);
+
+impl PluginHost for ChannelHost {
+    fn input_at(&self, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+    fn frame_rate(&self) -> f64 {
+        25.0
+    }
+    fn time(&self) -> f64 {
+        1.0
+    }
+    fn layer_channel(&self, param: &str, t: f64) -> Option<PluginImage> {
+        let v = self.0.filter(|_| param == "ch" && t == 1.0)?;
+        Some(PluginImage { width: 2, height: 2, pixels: vec![[v, 2.0 * v, 0.0, 1.0]; 4], origin: [0.0; 2], scale: 1.0 })
+    }
+}
+
+/// Render `org.test.button.channel` on a 2x2 frame: its first pixel.
+fn render_channel(host: &dyn PluginHost) -> Result<[f32; 4], String> {
+    let p = plugin("org.test.button.channel").ok_or("the channel effect is not registered")?;
+    let m = p.manifest().clone();
+    let mut px = vec![[0.5; 4]; 4];
+    let mut f = PluginFrame { width: 2, height: 2, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [2.0; 2] };
+    p.render_v2(&mut f, &PluginParams { manifest: &m, flat: &[-1.0], texts: &["albedo".into()] }, 1.0, host)?;
+    Ok(px[0])
+}
+
 /// Button presses, run in a child of the test with `EC_FAKE_MODE` `button` (a helper built on
 /// [`serve`]) or `rawbutton` (one that asks for render data while answering).
 fn run_button_checks(exe: &Path, mode: &str) -> bool {
@@ -551,7 +605,8 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
     effectcraft_helper_host::blocklist::set_state_dir(dir.join("state"));
     effectcraft_helper_host::client::set_edit_timeout(Duration::from_millis(1500));
     let r = effectcraft_helper_host::scan_paths(std::slice::from_ref(&exe.to_path_buf()), false);
-    all &= check(&format!("{mode}: scan registers the helper's effect"), r["loaded"].as_array().map_or(0, Vec::len) == 1, &r);
+    let want = if mode == "rawbutton" { 1 } else { 2 };
+    all &= check(&format!("{mode}: scan registers the helper's effects"), r["loaded"].as_array().map_or(0, Vec::len) == want, &r);
     if mode == "rawbutton" {
         let Some(fx) = plugin("org.test.rawbutton.ask") else { return check("the raw effect is registered", false, &r) };
         let t0 = Instant::now();
@@ -587,6 +642,11 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
         r.as_ref().is_err_and(|e| e.contains("no header")) && !effectcraft_helper_host::blocklist::is_blocked("org.test.button.load"),
         &r,
     );
+    // A render that asks `layer_channel`: the host's image, or nothing, and the render finishes.
+    let r = render_channel(&ChannelHost(Some(0.25)));
+    all &= check("layer_channel answers with the host's image", r == Ok([0.25, 0.5, 0.0, 1.0]), &r);
+    let r = render_channel(&ChannelHost(None));
+    all &= check("layer_channel answers null when there is none", r == Ok([-1.0; 4]), &r);
     // A press starts a stopped helper, as a render does.
     effectcraft_helper_host::stop_all();
     let r = fx.button(&press("load"));

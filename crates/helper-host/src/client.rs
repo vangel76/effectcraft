@@ -904,6 +904,7 @@ impl Helper {
                     Reply::Error { message } => return Err(Failure::Refused(message)),
                     Reply::InputAt { .. } => ("input_at", Request::Image { image: None }),
                     Reply::LayerInput { .. } => ("layer_input", Request::Image { image: None }),
+                    Reply::LayerChannel { .. } => ("layer_channel", Request::Image { image: None }),
                     Reply::ParamsAt { .. } => ("params_at", Request::Params { values: None }),
                     Reply::LayerMasks { .. } => ("layer_masks", Request::Masks { masks: None }),
                     other => return Err(Failure::Broken(format!("unexpected reply to button: {other:?}"))),
@@ -976,6 +977,7 @@ impl Helper {
                 // this helper again (on this thread: the turn is re-entered).
                 Reply::InputAt { time } => self.send_image(slot, host.input_at(time), started)?,
                 Reply::LayerInput { param, time } => self.send_image(slot, host.layer_input(&param, time), started)?,
+                Reply::LayerChannel { param, time } => self.send_image(slot, host.layer_channel(&param, time), started)?,
                 Reply::ParamsAt { time } => Request::Params { values: host.params_at(time) },
                 Reply::LayerMasks { param, time } => Request::Masks { masks: host.layer_masks(&param, time).map(bounded_masks) },
                 other => return Err(Failure::Broken(format!("unexpected reply during a render: {other:?}"))),
