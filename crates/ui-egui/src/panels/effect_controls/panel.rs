@@ -526,9 +526,22 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.ui.viewer.property_interacting = true;
         ctx.request_repaint();
     }
+    run_actions(app, &ctx, actions);
+}
+
+/// Run the panel's queued commands; a failure goes to the status line.
+fn run_actions(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Actions) {
     for (id, params) in actions {
-        if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
-            app.ui.status = e;
+        let (layer, fx) = (params["layer"].as_u64(), params["effect"].as_u64());
+        match crate::menus::invoke(app, ctx, &id, params) {
+            // A button's answer may twirl the effect's parameter sections open or closed.
+            Ok(r) if id == "effect.pluginButton" => {
+                if let (Some(layer), Some(fx)) = (layer, fx) {
+                    super::rows::apply_button_sections(app, layer, fx, &r["sections"]);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => app.ui.status = e,
         }
     }
 }

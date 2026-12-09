@@ -64,7 +64,7 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"hello","version":1,"frames":"<path>","features":["button","layer_channel","layer_channel_self"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
+| `{"op":"hello","version":1,"frames":"<path>","features":["button","layer_channel","layer_channel_self","button_sections"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
 | `{"op":"describe"}` | `{"op":"effects","effects":[{"manifest":{…},"padding":true,"notify_params":["p114"],"masks":true}],"errors":["…"]}` | `manifest` is a [plug-in API 2 manifest](plugins.md#plug-in-api-2-native-plug-ins) (id, name, category, params; a parameter's `group` shows as a twirl-down section and a text parameter's `browse` / `filters` add a file or folder button, both purely in Effect Controls). `padding: true` means EffectCraft asks `padding` before each render. `notify_params` (optional): see [Parameter changes](#parameter-changes). `masks: true` (optional): see [Masks](#masks). |
 | `{"op":"load","path":"…"}` | `effects` (only the new ones) or `error` | A file or folder the user picked. Replayed after a restart. |
 | `{"op":"padding","effect":"…","instance":7,"time":1.0,"scale":1.0,"layer_size":[w,h],"flat":[…],"texts":[…]}` | `{"op":"padding","pixels":3}` | Transparent pixels to add on each side before the render (at most 4096). With [masks](#masks), also `"masks":[…]`. |
@@ -101,7 +101,7 @@ EffectCraft uses an extension only with helpers that list it, so a helper withou
 with an empty list) is spoken to exactly as described above; the protocol version stays 1.
 Entries EffectCraft doesn't know are ignored, as is anything that isn't an array of strings.
 
-EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button", "layer_channel", "layer_channel_self"]`.
+EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button", "layer_channel", "layer_channel_self", "button_sections"]`.
 Some extensions add manifest parameter types, and a manifest with a type EffectCraft doesn't know
 fails as a whole. A helper should therefore offer such parameters only when EffectCraft lists
 the extension; an older EffectCraft sends no `features`, and then the helper describes its
@@ -114,6 +114,7 @@ effects without them. Helpers that don't read the field are unaffected (they ign
 | `masks` | helper | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
 | `button` | EffectCraft | [Buttons](#buttons): the manifest parameter type `button`, the `button` request, its `set_params` / `done` reply. |
 | `layer_channel` | EffectCraft | [Footage channels](#footage-channels): the manifest parameter type `channel` and the `layer_channel` callback. |
+| `button_sections` | EffectCraft | [Buttons](#buttons): `sections` in the `set_params` answer to a `button` twirls the effect's parameter sections open or closed. |
 | `layer_channel_self` | EffectCraft | [Footage channels](#footage-channels): a `channel` parameter whose layer parameter has no layer chosen reads the footage of the layer the effect is applied to. |
 
 ### Parameter changes
@@ -202,6 +203,15 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
     clamps), not refused. Otherwise every value is set
     at the current time as **one undo step**; an animated parameter gets a keyframe there, as an
     edit in Effect Controls does. Setting them sends no `param_changed`.
+  - With `button_sections` in EffectCraft's `hello`, that `set_params` may also carry
+    `"sections": {"Bloom": true, "Bloom/Advanced": false}`: group paths (as in the manifest's
+    `group`, read with segments trimmed and empty ones dropped) → `true` to show the section
+    expanded, `false` collapsed in Effect Controls. Every section with that path is set (a path
+    that comes back later in the manifest is a section of its own). It is interface state, not
+    part of the undo step, and applies only when the values were applied. Read leniently: an
+    entry that isn't a bool, a path the manifest has no section for or longer than 256 bytes, and
+    entries past 256 are ignored, never the reply. `effect.pluginButton` returns the states it
+    accepted as `sections: {path: expanded}`; without a display they are only reported.
   - `{"op":"done"}`: nothing to set.
   - `{"op":"error","message":"…"}`: shown to the user; nothing is set.
 

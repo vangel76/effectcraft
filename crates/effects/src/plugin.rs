@@ -548,10 +548,45 @@ pub enum ButtonAnswer {
     /// Set these parameters (a JSON object of parameter id → value in the units of
     /// [`param_values`]; text and hidden parameters take a string). The host checks the whole
     /// answer ([`strict_values`]) and sets nothing when one entry doesn't fit. `message` is shown
-    /// to the user.
-    SetParams { values: serde_json::Value, message: Option<String> },
+    /// to the user. `sections` (a JSON object of group path → `true` expanded / `false` collapsed;
+    /// `null` when absent) asks Effect Controls to twirl the effect's parameter sections open or
+    /// closed; read leniently ([`section_states`]).
+    SetParams { values: serde_json::Value, message: Option<String>, sections: serde_json::Value },
     /// Nothing to set.
     Done,
+}
+
+/// A parameter's `group` as Effect Controls reads it: the path's segments, trimmed, empty ones
+/// dropped (`" A / /B "` → `["A", "B"]`).
+pub fn group_path(group: &str) -> Vec<String> {
+    group.split('/').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// The most section states one button answer sets ([`section_states`]).
+pub const MAX_SECTION_STATES: usize = 256;
+
+/// The section states of a button answer (`sections`: group path → `true` expanded / `false`
+/// collapsed) that fit manifest `m`, each path normalised as [`group_path`] reads it and joined
+/// with `/`: paths of at most 256 bytes naming a section of the manifest (a group path of a
+/// parameter or a leading part of one), with a bool, at most [`MAX_SECTION_STATES`] of them.
+/// Anything else is left out; anything but an object gives nothing.
+pub fn section_states(m: &PluginManifest, raw: &serde_json::Value) -> Vec<(String, bool)> {
+    let Some(obj) = raw.as_object() else { return vec![] };
+    let groups: Vec<Vec<String>> = m.params.iter().map(|p| group_path(&p.group)).filter(|g| !g.is_empty()).collect();
+    let mut out: Vec<(String, bool)> = vec![];
+    for (path, v) in obj.iter().take(MAX_SECTION_STATES) {
+        let (Some(open), true) = (v.as_bool(), path.len() <= 256) else { continue };
+        let segs = group_path(path);
+        if segs.is_empty() || !groups.iter().any(|g| g.starts_with(&segs)) {
+            continue;
+        }
+        let key = segs.join("/");
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 = open,
+            None => out.push((key, open)),
+        }
+    }
+    out
 }
 
 /// [`set_param_change_timeout`] (milliseconds; 0 = not set).

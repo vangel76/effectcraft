@@ -1012,12 +1012,8 @@ impl Sections {
     /// no groups.
     fn of(effect: &str, uid: u64, rect: Rect, depth: usize) -> Option<Sections> {
         let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
-        let groups: std::collections::HashMap<String, Vec<String>> = pl
-            .manifest()
-            .params
-            .iter()
-            .map(|q| (q.id.clone(), q.group.split('/').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()))
-            .collect();
+        let groups: std::collections::HashMap<String, Vec<String>> =
+            pl.manifest().params.iter().map(|q| (q.id.clone(), effectcraft_engine::effects::plugin::group_path(&q.group))).collect();
         groups.values().any(|g| !g.is_empty()).then_some(Sections { effect: uid, rect, depth, groups, open: vec![], closed_at: None })
     }
 
@@ -1076,6 +1072,43 @@ impl Sections {
         // (the title is the plug-in's own text)
         p.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, title, Tokens::ui(12.0), t.text);
         open
+    }
+}
+
+/// Twirl the parameter sections of plug-in effect instance `fx` on layer `layer` (active comp)
+/// open or closed as a button's answer asks (`sections`: group path → expanded, as
+/// `effect.pluginButton` returns them). Every section with that path is set: a path that comes
+/// back later in the manifest is a section of its own there. Sections are found in manifest
+/// order, as Effect Controls draws them.
+pub(super) fn apply_button_sections(app: &mut EffectcraftApp, layer: u64, fx: u64, sections: &serde_json::Value) {
+    let Some(states) = sections.as_object().filter(|o| !o.is_empty()) else { return };
+    let effect = {
+        let Some(comp) = app.session.active_comp() else { return };
+        let Some(g) = comp.layer(effectcraft_engine::project::LayerId(layer)).and_then(|l| l.props.find_group(fx)) else { return };
+        let GroupKind::Effect { effect } = &g.kind else { return };
+        effect.clone()
+    };
+    let Some(pl) = effectcraft_engine::effects::plugin::plugin(&effect) else { return };
+    // Each section as Sections::enter meets it: (its path, its twirl key).
+    let mut keys: Vec<(String, u64)> = vec![];
+    let mut open: Vec<String> = vec![];
+    for q in pl.manifest().params.iter().filter(|q| !matches!(q.kind, effectcraft_engine::effects::plugin::PluginParamKind::Hidden { .. })) {
+        let path = effectcraft_engine::effects::plugin::group_path(&q.group);
+        let same = open.iter().zip(&path).take_while(|(a, b)| a == b).count();
+        open.truncate(same);
+        for (i, seg) in path.iter().enumerate().skip(same) {
+            open.push(seg.clone());
+            keys.push((path[..=i].join("/"), section_key(fx, &path[..=i], &q.id)));
+        }
+    }
+    for (path, expanded) in states.iter().filter_map(|(k, v)| Some((k, v.as_bool()?))) {
+        for (_, key) in keys.iter().filter(|(p, _)| p == path) {
+            if expanded {
+                app.ui.fx_closed.remove(key);
+            } else {
+                app.ui.fx_closed.insert(*key);
+            }
+        }
     }
 }
 

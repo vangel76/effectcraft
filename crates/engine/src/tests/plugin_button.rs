@@ -56,7 +56,7 @@ impl EffectPlugin for Presser {
             Mode::TheButton => json!({"amount": 75.0, "load": 1}),
             Mode::Fail => return Err("the file has no header".into()),
         };
-        Ok(ButtonAnswer::SetParams { values, message: Some("Loaded 2 values".into()) })
+        Ok(ButtonAnswer::SetParams { values, message: Some("Loaded 2 values".into()), sections: Value::Null })
     }
 }
 

@@ -84,6 +84,7 @@ fn button_answer(press: &ButtonPress) -> Result<ButtonAnswer, String> {
         "load" => Ok(ButtonAnswer::SetParams {
             values: serde_json::json!({"label": format!("{:?}|{}|{}", press.flat, press.texts.join(","), press.time)}),
             message: Some("loaded".into()),
+            sections: serde_json::Value::Null,
         }),
         "noop" => Ok(ButtonAnswer::Done),
         "slow" => {
@@ -555,7 +556,7 @@ fn serve_raw_button() -> Result<(), String> {
                 if !matches!(answer, Some(Request::Image { image: None })) {
                     return Err(format!("expected no image, got {answer:?}"));
                 }
-                send(&Reply::SetParams { values: Some(serde_json::json!({"amount": 0.5})), ui: None, message: None })?
+                send(&Reply::SetParams { values: Some(serde_json::json!({"amount": 0.5})), ui: None, message: None, sections: None })?
             }
             Request::Render(_) => send(&Reply::Done)?,
             Request::Ping => send(&Reply::Pong)?,
@@ -643,7 +644,8 @@ fn run_button_checks(exe: &Path, mode: &str) -> bool {
     all &= check("the helper saw `button` in EffectCraft's hello", buttons == ["load", "noop", "fail", "slow"], &buttons);
     // The press carries the values a render would: the helper answers with what it was told.
     let r = fx.button(&press("load"));
-    let want = ButtonAnswer::SetParams { values: serde_json::json!({"label": "[0.5, 2.0]|x|1.5"}), message: Some("loaded".into()) };
+    let want =
+        ButtonAnswer::SetParams { values: serde_json::json!({"label": "[0.5, 2.0]|x|1.5"}), message: Some("loaded".into()), sections: serde_json::Value::Null };
     all &= check("a press round trip", r.as_ref() == Ok(&want), &r);
     all &= check("a press that sets nothing", fx.button(&press("noop")) == Ok(ButtonAnswer::Done), "");
     let r = fx.button(&press("fail"));
