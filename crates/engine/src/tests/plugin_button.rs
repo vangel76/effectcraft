@@ -152,3 +152,21 @@ fn an_answer_that_does_not_fit_changes_nothing() {
         assert_eq!(s.history.undo.len(), undo_before, "{tag}");
     }
 }
+
+/// `effect.plugins.list` reports a plug-in's browse buttons (with their filters) and groups.
+#[test]
+fn the_plugin_list_reports_browse_and_groups() {
+    let m: PluginManifest = serde_json::from_value(json!({"api": 2, "id": "org.test.button.browse", "name": "Browser", "category": "Test", "params": [
+        {"id": "file", "name": "File", "type": "text", "browse": "file", "filters": [{"name": "OpenEXR", "extensions": ["exr"]}], "group": "Input"},
+        {"id": "amount", "name": "Amount", "type": "slider", "default": 1}
+    ]}))
+    .unwrap();
+    let p = Arc::new(Presser { m, notify: vec![], mode: Mode::Load, presses: Mutex::new(vec![]), changes: AtomicUsize::new(0) });
+    register_plugin(p).unwrap();
+    let mut s = Session::default();
+    let list = s.execute("effect.plugins.list", json!({})).unwrap();
+    let e = list["plugins"].as_array().unwrap().iter().find(|e| e["id"] == "org.test.button.browse").cloned().unwrap();
+    assert_eq!(e["browse"], json!([{"id": "file", "name": "File", "browse": "file", "filters": [{"name": "OpenEXR", "extensions": ["exr"]}]}]));
+    assert_eq!(e["groups"], json!([{"id": "file", "group": "Input"}]));
+    assert_eq!(e["params"], json!(["file", "amount"]), "the property ids are as without groups");
+}

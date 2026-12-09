@@ -28,6 +28,17 @@ fn plugins_list(s: &mut Session, _: &Value) -> Result<Value> {
                 "params": spec.params.iter().map(|p| p.id).collect::<Vec<_>>(),
                 // Button parameters: no properties, pressed with `effect.pluginButton`.
                 "buttons": m.as_ref().map(|m| m.params.iter().filter(|q| q.kind.is_button()).map(|q| json!({"id": q.id, "name": q.name})).collect::<Vec<_>>()),
+                // Text parameters with a browse button (`browse`: file / folder, `filters`).
+                "browse": m.as_ref().map(|m| m.params.iter().filter_map(|q| {
+                    let b = match q.kind.browse()? {
+                        plugin::Browse::File => "file",
+                        plugin::Browse::Folder => "folder",
+                    };
+                    let filters: Vec<Value> = q.kind.file_filters().into_iter().map(|f| json!({"name": f.name, "extensions": f.extensions})).collect();
+                    Some(json!({"id": q.id, "name": q.name, "browse": b, "filters": filters}))
+                }).collect::<Vec<_>>()),
+                // Parameter groups (shown as twirl-down sections; property ids don't change).
+                "groups": m.as_ref().map(|m| m.params.iter().filter(|q| !q.group.trim().is_empty()).map(|q| json!({"id": q.id, "group": q.group})).collect::<Vec<_>>()),
                 // Channel parameters: the name of a channel group of the footage of the layer in
                 // their layer parameter.
                 "channels": m.as_ref().map(|m| m.params.iter().filter_map(|q| match &q.kind {
@@ -1453,7 +1464,7 @@ pub fn specs() -> Vec<CommandSpec> {
         crate::query!(
             "effect.plugins.list",
             "List Effect Plug-ins",
-            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, buttons: [{id, name}], channels: [{id, name, layer, default}], error}]}",
+            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, buttons: [{id, name}], channels: [{id, name, layer, default}], browse: [{id, name, browse: file|folder, filters: [{name, extensions}]}], groups: [{id, group}], error}]}",
             plugins_list
         ),
         cmd!(

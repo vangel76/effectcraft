@@ -498,7 +498,12 @@ impl Provider for ButtonProvider {
             group: String::new(),
             kind: PluginParamKind::Slider { default: 2.0, min: 0.0, max: 4.0, slider_min: None, slider_max: None, decimals: 2, integer: false },
         });
-        params.push(PluginParam { id: "label".into(), name: "Label".into(), group: String::new(), kind: PluginParamKind::Text { default: "x".into() } });
+        params.push(PluginParam {
+            id: "label".into(),
+            name: "Label".into(),
+            group: String::new(),
+            kind: PluginParamKind::Text { default: "x".into(), browse: None, filters: None },
+        });
         let mut v: Vec<Arc<dyn EffectPlugin>> = vec![Arc::new(Fake::new(manifest("org.test.button.load", params), Kind::Buttons))];
         if self.host.iter().any(|f| f == effectcraft_helper_host::protocol::FEATURE_LAYER_CHANNEL) {
             let src = PluginParam { id: "src".into(), name: "Passes".into(), group: String::new(), kind: PluginParamKind::Layer };

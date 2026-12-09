@@ -596,7 +596,30 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     let PropCx { t, uid, cy, vx, r, layer, group, prop, .. } = *cx;
     // Cryptomatte's Selection also has an eyedropper that picks IDs in the viewer (#473).
     let crypto = matches!(&group.kind, GroupKind::Effect { effect } if effect == "ec.3d.cryptomatte") && prop.match_id == "selection";
-    let fr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - if crypto { 36.0 } else { 12.0 }).clamp(80.0, 320.0), 18.0));
+    // A plug-in's text parameter with a browse button (`browse` in its manifest): "…" after the field.
+    let browse = plugin_browse(group, prop);
+    let fr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - if crypto || browse.is_some() { 36.0 } else { 12.0 }).clamp(80.0, 320.0), 18.0));
+    if let Some((kind, exts)) = browse {
+        let br = Rect::from_center_size(pos2(fr.max.x + 14.0, cy), vec2(22.0, 18.0));
+        let resp = widgets::text_button(ui, br, "…", false, &t, egui::Id::unique(("ec-browse", uid)));
+        let name = crate::i18n::tr_args("Browse for {}", &[&prop.name]);
+        crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &name);
+        let resp = resp.on_hover_text(name.clone());
+        app.auto.add_response(&format!("effectControls.prop.{uid}.browse"), &resp, &name);
+        if resp.clicked() {
+            let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+            let picked = match kind {
+                effectcraft_engine::effects::plugin::Browse::File => app.hooks.pick_files.as_ref().map(|pick| pick(&ext_refs).into_iter().next()),
+                effectcraft_engine::effects::plugin::Browse::Folder => app.hooks.pick_folder.as_ref().map(|pick| pick()),
+            };
+            match picked {
+                // One undo step, as typing it in is.
+                Some(Some(path)) => actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path}))),
+                Some(None) => {}
+                None => app.ui.status = crate::i18n::tr("No file dialog is available here: type the path into the field").to_string(),
+            }
+        }
+    }
     if crypto {
         let er = Rect::from_center_size(pos2(fr.max.x + 14.0, cy), vec2(18.0, 18.0));
         let active = app.ui.fx_pick.as_ref().is_some_and(|k| k.prop == uid && k.kind == crate::panels::crypto_pick::KIND);
@@ -625,6 +648,24 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     } else if resp.has_focus() {
         ui.data_mut(|d| d.insert_temp(bid, buf));
     }
+}
+
+/// What a plug-in's text parameter browses for (`browse` in its manifest) and the file
+/// extensions offered (its `filters`, all together; empty: any file). `None` for other parameters.
+fn plugin_browse(group: &PropGroup, prop: &Property) -> Option<(effectcraft_engine::effects::plugin::Browse, Vec<String>)> {
+    let GroupKind::Effect { effect } = &group.kind else { return None };
+    let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
+    let q = pl.manifest().params.iter().find(|q| q.id == prop.match_id)?;
+    let kind = q.kind.browse()?;
+    let mut exts: Vec<String> = vec![];
+    for f in q.kind.file_filters() {
+        for e in f.extensions {
+            if !exts.contains(&e) {
+                exts.push(e);
+            }
+        }
+    }
+    Some((kind, exts))
 }
 
 fn value_gradient(app: &mut EffectcraftApp, cx: &PropCx, value: &Value) {
@@ -801,13 +842,21 @@ pub(super) fn group_rows(
     let t = app.tokens;
     // A plug-in effect's buttons are no properties: they come from its manifest, each drawn
     // before the parameter that follows it there.
-    let mut buttons = if depth == 0 && fx.path.is_empty() { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
+    let plugin_root = depth == 0 && fx.path.is_empty();
+    let mut buttons = if plugin_root { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
+    // A plug-in effect's manifest `group` paths fold its parameters into twirl-down sections:
+    // only how they are drawn (their properties stay where they are).
+    let mut sections = if plugin_root { Sections::of(fx.effect, fx.root.uid, rect, depth) } else { None };
     for c in &g.children {
         if let Node::Prop(pr) = c {
             let before: Vec<PluginButton> = buttons.iter().filter(|b| b.next.as_deref() == Some(pr.match_id.as_str())).cloned().collect();
             buttons.retain(|b| b.next.as_deref() != Some(pr.match_id.as_str()));
             for b in &before {
-                button_row(app, ui, layer.id.0, b, rect, y, actions);
+                let shown = sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &b.id, y));
+                if shown {
+                    let at = depth + sections.as_ref().map_or(0, Sections::level);
+                    button_row(app, ui, layer.id.0, &PluginButton { level: at, ..b.clone() }, rect, y, actions);
+                }
             }
         }
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
@@ -816,6 +865,12 @@ pub(super) fn group_rows(
                 if matches!(pr.ui, ParamUi::Hidden) || pr.three_d_only && !layer.is_3d() || !fx.shown(layer, ectx, &pr.match_id) {
                     continue;
                 }
+                if !sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &pr.match_id, y)) {
+                    continue;
+                }
+                let depth = depth + sections.as_ref().map_or(0, Sections::level);
+                // (a section header may have been drawn above it)
+                let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
                 *y += ROW;
                 let indent = PARAM_NAME_X - 13.0 + TREE_INDENT * depth as f32;
                 let visible = !(r.max.y < rect.min.y || r.min.y > rect.max.y);
@@ -876,8 +931,122 @@ pub(super) fn group_rows(
     }
     // The buttons after the last parameter (or before one this instance doesn't have).
     for b in &buttons {
-        button_row(app, ui, layer.id.0, b, rect, y, actions);
+        if sections.as_mut().is_none_or(|s| s.enter(app, ui, p, &b.id, y)) {
+            let at = depth + sections.as_ref().map_or(0, Sections::level);
+            button_row(app, ui, layer.id.0, &PluginButton { level: at, ..b.clone() }, rect, y, actions);
+        }
     }
+}
+
+/// The twirl-down sections of a plug-in effect's parameters in Effect Controls: consecutive
+/// parameters (and buttons) with the same manifest `group` path (`"Advanced/Edges"`) are drawn
+/// under a section header per path segment, nested, in manifest order. Purely visual: the
+/// properties keep their ids and order. A section's twirl state is kept with the other twirls
+/// (`fx_closed`, per effect instance), open by default.
+struct Sections {
+    /// The effect instance (its group's uid).
+    effect: u64,
+    rect: Rect,
+    /// The tree depth of the effect's parameters.
+    depth: usize,
+    /// Manifest parameter id → its group path.
+    groups: std::collections::HashMap<String, Vec<String>>,
+    /// The sections entered now, outermost first, each with its twirl key.
+    open: Vec<(String, u64)>,
+    /// The first of [`Sections::open`] that is twirled closed (what is under it isn't drawn).
+    closed_at: Option<usize>,
+}
+
+impl Sections {
+    /// The sections of plug-in effect `effect` (instance `uid`); `None` when its manifest has
+    /// no groups.
+    fn of(effect: &str, uid: u64, rect: Rect, depth: usize) -> Option<Sections> {
+        let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
+        let groups: std::collections::HashMap<String, Vec<String>> = pl
+            .manifest()
+            .params
+            .iter()
+            .map(|q| (q.id.clone(), q.group.split('/').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()))
+            .collect();
+        groups.values().any(|g| !g.is_empty()).then_some(Sections { effect: uid, rect, depth, groups, open: vec![], closed_at: None })
+    }
+
+    /// How many sections deep the next item is drawn.
+    fn level(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Enter the sections of manifest parameter `id` before it is drawn at `*y`: leave those it
+    /// isn't in and draw the header of each one it opens (advancing `*y`). An id that isn't in the
+    /// manifest (a layer parameter's hidden companion) stays where it is. Whether the item is
+    /// shown (no section around it is twirled closed).
+    fn enter(&mut self, app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, id: &str, y: &mut f32) -> bool {
+        let Some(path) = self.groups.get(id).cloned() else { return self.closed_at.is_none() };
+        let same = self.open.iter().zip(&path).take_while(|((a, _), b)| a == *b).count();
+        self.open.truncate(same);
+        if self.closed_at.is_some_and(|c| c >= same) {
+            self.closed_at = None;
+        }
+        for (i, title) in path.iter().enumerate().skip(same) {
+            let key = section_key(self.effect, &path[..=i], id);
+            self.open.push((title.clone(), key));
+            if self.closed_at.is_some() {
+                continue;
+            }
+            if !self.header(app, ui, p, (title, key, i), y) {
+                self.closed_at = Some(i);
+            }
+        }
+        self.closed_at.is_none()
+    }
+
+    /// One section header row at `*y`: twirl and title. The twirl takes the keyboard focus
+    /// (Enter / Space toggle it) and tells assistive technology whether it is expanded.
+    /// `section`: its title, twirl key and nesting level. Whether it is open.
+    fn header(&self, app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, (title, key, level): (&str, u64, usize), y: &mut f32) -> bool {
+        let open = !app.ui.fx_closed.contains(&key);
+        let r = Rect::from_min_size(pos2(self.rect.min.x, *y), vec2(self.rect.width(), ROW));
+        *y += ROW;
+        if r.max.y < self.rect.min.y || r.min.y > self.rect.max.y {
+            return open;
+        }
+        let t = app.tokens;
+        let tw = Rect::from_center_size(pos2(r.min.x + PARAM_NAME_X - 12.0 + TREE_INDENT * (self.depth + level) as f32, r.center().y), vec2(12.0, 12.0));
+        let resp = widgets::twirl(ui, tw, open, egui::Id::unique(("ec-plugin-section", key)), &t);
+        crate::a11y::disclosure(&resp, title, open);
+        app.auto.add_response(&format!("effectControls.effect.{}.section.{key:016x}", self.effect), &resp, title);
+        if resp.clicked() {
+            if open {
+                app.ui.fx_closed.insert(key);
+            } else {
+                app.ui.fx_closed.remove(&key);
+            }
+            resp.request_focus();
+        }
+        // (the title is the plug-in's own text)
+        p.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, title, Tokens::ui(12.0), t.text);
+        open
+    }
+}
+
+/// The twirl key of a plug-in parameter section: effect instance `effect`, the section's path and
+/// the first parameter in it (so a path that comes back later in the manifest is another section).
+/// FNV-1a, so it is the same in every build; the top bit keeps it apart from property uids.
+fn section_key(effect: u64, path: &[String], first: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(&effect.to_le_bytes());
+    for seg in path {
+        eat(seg.as_bytes());
+        eat(&[0]);
+    }
+    eat(first.as_bytes());
+    h | (1 << 63)
 }
 
 /// A button parameter of a plug-in effect (an effect helper's `button`).
@@ -889,6 +1058,8 @@ struct PluginButton {
     name: String,
     /// The parameter after it in the manifest (`None`: it comes last).
     next: Option<String>,
+    /// How deep in the tree it is drawn (sections included).
+    level: usize,
 }
 
 /// The buttons of plug-in effect `effect` (instance `uid`), in manifest order.
@@ -898,7 +1069,7 @@ fn plugin_buttons(effect: &str, uid: u64) -> Vec<PluginButton> {
     let mut out = vec![];
     for (i, b) in params.iter().enumerate().filter(|(_, q)| q.kind.is_button()) {
         let next = params.iter().skip(i + 1).find(|q| !q.kind.is_button()).map(|q| q.id.clone());
-        out.push(PluginButton { effect: uid, id: b.id.clone(), name: b.name.clone(), next });
+        out.push(PluginButton { effect: uid, id: b.id.clone(), name: b.name.clone(), next, level: 0 });
     }
     out
 }
@@ -915,7 +1086,8 @@ fn button_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, layer: u64, b: &Plugi
     }
     let t = app.tokens;
     let width = ui.painter().layout_no_wrap(b.name.clone(), Tokens::medium(12.0), t.text).size().x + 24.0;
-    let br = Rect::from_min_size(pos2(r.min.x + PARAM_NAME_X, r.center().y - 9.0), vec2(width.clamp(60.0, (r.width() - PARAM_NAME_X - 8.0).max(60.0)), 18.0));
+    let x = PARAM_NAME_X + TREE_INDENT * b.level as f32;
+    let br = Rect::from_min_size(pos2(r.min.x + x, r.center().y - 9.0), vec2(width.clamp(60.0, (r.width() - x - 8.0).max(60.0)), 18.0));
     // (the label is the plug-in's own text: it is shown as the plug-in gives it)
     let resp = widgets::text_button(ui, br, &b.name, false, &t, egui::Id::unique(("ec-plugin-button", effect, b.id.as_str())));
     app.auto.add_response(&format!("effectControls.effect.{effect}.button.{}", b.id), &resp, &b.name);
