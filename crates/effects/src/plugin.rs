@@ -805,7 +805,8 @@ pub trait EffectPlugin: Send + Sync {
     }
     /// Whether a render that fails leaves `frame`'s pixels untouched. Default false: the host
     /// then keeps a copy of the frame to put back. A plug-in that only writes its result once it
-    /// has all of it (an external helper) says true and saves that copy of every frame.
+    /// has all of it (an external helper) says true and saves that copy of every frame; if
+    /// writing that result itself fails part way, it clears the frame instead.
     fn keeps_frame_on_error(&self) -> bool {
         false
     }

@@ -22,8 +22,8 @@ use effectcraft_effects::plugin::{
 use crate::blocklist;
 use crate::frames::Exchange;
 use crate::protocol::{
-    FEATURE_MASKS, FEATURE_PARAM_CHANGED, HELPER_ARG, HOST_FEATURES, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request,
-    bounded_masks, feature_list, parse_reply, request_line,
+    FEATURE_MASKS, FEATURE_PARAM_CHANGED, FEATURE_REUSE_IMAGES, HELPER_ARG, HOST_FEATURES, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest,
+    Reply, Request, bounded_masks, feature_list, parse_reply, request_line,
 };
 
 /// How deep renders through one helper may nest (an effect asking for its input, which another
@@ -1045,7 +1045,15 @@ impl Helper {
         loop {
             let reply = self.with_running(slot, started, |c| c.call(&next, render_timeout()))?;
             next = match reply {
-                Reply::Done => return self.with_running(slot, started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Broken)),
+                Reply::Done => {
+                    let read = self.with_running(slot, started, |c| c.exchange.read_into(at, frame.pixels).map_err(Failure::Broken));
+                    if read.is_err() {
+                        // A read that failed part way leaves some of the result in the frame:
+                        // clear it, so the failure shows as an empty frame, not a half-processed one.
+                        frame.pixels.fill([0.0; 4]);
+                    }
+                    return read;
+                }
                 Reply::Error { message } => return Err(Failure::Refused(message)),
                 // Host callbacks run without holding the process, so they may render through
                 // this helper again (on this thread: the turn is re-entered).
@@ -1079,12 +1087,17 @@ impl Helper {
         make: impl FnOnce(&str) -> Option<PluginImage>,
         started: u64,
     ) -> Result<Request, Failure> {
-        if let Some(image) = answered.get(&key) {
+        // Only helpers that announce they never write into callback images get an answer again.
+        let reuse = self.has_feature(FEATURE_REUSE_IMAGES);
+        if reuse && let Some(image) = answered.get(&key) {
             return Ok(Request::Image { image });
         }
         let img = make(&key.param);
         let (answer, stored) = self.send_image(slot, img, started)?;
-        if stored && let Request::Image { image } = &answer {
+        if reuse
+            && stored
+            && let Request::Image { image } = &answer
+        {
             answered.put(key, *image);
         }
         Ok(answer)
