@@ -199,6 +199,16 @@ impl EffectHost for FxHost<'_, '_, '_> {
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
         Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }
+
+    fn layer_channel_at(&self, id: u64, comp_time: f64, group: &str) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if !comp_time.is_finite() {
+            return None;
+        }
+        let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
+        // In layer space; moved into its effect space as `layer_at` moves its pixels.
+        Some(self.pixels(other, self.r.layer_channel(&ctx, other, group)?, true))
+    }
 }
 
 /// Parameter `id` (a flattened id: match ids joined by `/`) of effect `effect_index` in

@@ -38,6 +38,7 @@ mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
+pub mod layer_channel;
 mod matte;
 #[cfg(test)]
 mod tests_4368;
@@ -635,6 +636,15 @@ pub trait EffectHost: Sync {
     /// with that layer's effect size ([`LayerPixels::size`]); a text layer adds its glyph
     /// outlines as closed paths. `None` when unavailable.
     fn layer_mask_paths(&self, _id: u64, _comp_time: f64) -> Option<(Vec<MaskPath>, [f64; 2])> {
+        None
+    }
+    /// OpenEXR layer `group` of the footage that layer `id` shows at comp time `comp_time`
+    /// (seconds), as [`AuxChannels::layer_image`] maps it, in that layer's effect space like
+    /// [`EffectHost::layer_at`]: the source frame the layer's own picture shows then (its start,
+    /// in point, stretch, Time Remap and footage interpretation), without its masks and effects,
+    /// values as stored. `None` when the layer is not footage, its footage has no such layer, or
+    /// there is no frame. See [`crate::layer_channel`].
+    fn layer_channel_at(&self, _id: u64, _comp_time: f64, _group: &str) -> Option<LayerPixels> {
         None
     }
 }

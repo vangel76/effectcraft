@@ -62,6 +62,9 @@ pub enum AuxLookup {
     /// The rank planes of the Cryptomatte layer the effect reads: Layer Name `name`, else the
     /// layer of the Layer popup's stored value `index` ([`crypto_layer_named`]).
     Crypto { name: String, index: usize },
+    /// Every channel of this OpenEXR layer (the name before a channel's last `.`), as
+    /// [`AuxChannels::layer_image`] reads them: a plug-in effect's channel parameter.
+    Layer(String),
 }
 
 impl AuxLookup {
@@ -119,6 +122,11 @@ impl AuxNeed {
                             mark(Some(id));
                             mark(Some(cov));
                         }
+                    }
+                }
+                AuxLookup::Layer(layer) => {
+                    for i in names.layer_channels(layer) {
+                        mark(Some(i));
                     }
                 }
             }
@@ -196,6 +204,58 @@ impl AuxChannels {
 }
 
 pub use craft_exr::channels::split_channel;
+
+impl AuxChannels {
+    /// The positions in [`AuxChannels::channels`] of OpenEXR layer `layer`'s channels (the
+    /// layer is the name before a channel's last `.`), in the layer's own order: its red, green,
+    /// blue and alpha channels first in that order (also `X Y Z`, `U V` and the spelled-out
+    /// colour names, any case; files store channels sorted, `B G R`), then any others in stored
+    /// order. Empty when the layer has no channel here.
+    pub fn layer_channels(&self, layer: &str) -> Vec<usize> {
+        let chans: Vec<(usize, &str)> =
+            self.channels.iter().enumerate().filter(|(_, (n, _))| split_channel(n).0 == layer).map(|(i, (n, _))| (i, split_channel(n).1)).collect();
+        const SLOTS: [&[&str]; 4] = [&["R", "red", "X", "U"], &["G", "green", "Y", "V"], &["B", "blue", "Z"], &["A", "alpha"]];
+        let mut out: Vec<usize> = vec![];
+        for slot in SLOTS {
+            if let Some((i, _)) = chans.iter().find(|(i, c)| !out.contains(i) && slot.iter().any(|w| c.eq_ignore_ascii_case(w))) {
+                out.push(*i);
+            }
+        }
+        for (i, _) in &chans {
+            if !out.contains(i) {
+                out.push(*i);
+            }
+        }
+        out
+    }
+
+    /// OpenEXR layer `layer` as a picture of the planes' size, values as stored (no colour
+    /// conversion, no premultiplication, no clamping). Its channels, in the order of
+    /// [`AuxChannels::layer_channels`], go into the picture as follows: one channel into red,
+    /// green and blue; two into red and green (blue 0); three into red, green and blue; four or
+    /// more: the first four into red, green, blue and alpha. Alpha is 1 when the layer has no
+    /// fourth channel. `None` when the layer has no channel here or a plane is not the planes'
+    /// size.
+    pub fn layer_image(&self, layer: &str) -> Option<crate::Image> {
+        let idx = self.layer_channels(layer);
+        let n = (self.width as usize).checked_mul(self.height as usize)?;
+        let planes: Vec<&[f32]> = idx.iter().take(4).map(|&i| self.channels.get(i).map(|(_, v)| v.as_slice())).collect::<Option<_>>()?;
+        if planes.is_empty() || planes.iter().any(|p| p.len() != n) {
+            return None;
+        }
+        let mut img = crate::Image::new(self.width, self.height);
+        for (k, px) in img.data.iter_mut().enumerate() {
+            let v = |c: usize| planes.get(c).map_or(0.0, |p| p[k]);
+            *px = match planes.len() {
+                1 => [v(0), v(0), v(0), 1.0],
+                2 => [v(0), v(1), 0.0, 1.0],
+                3 => [v(0), v(1), v(2), 1.0],
+                _ => [v(0), v(1), v(2), v(3)],
+            };
+        }
+        Some(img)
+    }
+}
 
 /// The Cryptomatte layer a channel name's first rank `R` belongs to (`CryptoObject00.R` →
 /// `CryptoObject`), any case of the component letter.
@@ -595,5 +655,22 @@ mod tests {
         some.listed = all.names().iter().map(|n| n.to_string()).collect();
         assert_eq!(some.crypto_layers(), all.crypto_layers());
         assert_eq!(crypto_layer_name(&some, 3), crypto_layer_name(&all, 3));
+    }
+
+    /// A plug-in's channel parameter reads one OpenEXR layer: its channels in R G B A order
+    /// whatever order the file stores them in, mapped by count, values untouched; declaring the
+    /// layer reads exactly its channels.
+    #[test]
+    fn a_layer_maps_into_rgba_by_its_channel_count() {
+        let mut a = AuxChannels::new(1, 1, 1.0);
+        for (n, v) in [("albedo.B", 3.0), ("albedo.G", 2.0), ("albedo.R", -1.5), ("depth.Z", 7.0), ("uv.V", 0.25), ("uv.U", 0.75), ("albedox.R", 9.0)] {
+            a.channels.push((n.into(), vec![v]));
+        }
+        assert_eq!(a.layer_image("albedo").map(|i| i.data), Some(vec![[-1.5, 2.0, 3.0, 1.0]]));
+        assert_eq!(a.layer_image("depth").map(|i| i.data), Some(vec![[7.0, 7.0, 7.0, 1.0]]));
+        assert_eq!(a.layer_image("uv").map(|i| i.data), Some(vec![[0.75, 0.25, 0.0, 1.0]]));
+        assert_eq!(a.layer_image("missing"), None);
+        let need = AuxNeed::Lookups(vec![AuxLookup::Layer("albedo".into())]);
+        assert_eq!(need.resolve(&a).unwrap(), ["albedo.B", "albedo.G", "albedo.R"]);
     }
 }
