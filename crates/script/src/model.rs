@@ -351,6 +351,15 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 GroupKind::Effect { effect } => Some(effect.clone()),
                 _ => None,
             });
+            // A plug-in effect's buttons (no properties: pressed with `effect.pluginButton`).
+            if let GroupKind::Effect { effect } = &g.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+            {
+                let buttons: Vec<J> = pl.manifest().params.iter().filter(|q| q.kind.is_button()).map(|q| json!({"id": q.id, "name": q.name})).collect();
+                if !buttons.is_empty() {
+                    o["buttons"] = json!(buttons);
+                }
+            }
             if let GroupKind::Mask { mode, inverted, color, locked, .. } = &g.kind {
                 o["maskMode"] = json!(mode.label());
                 o["inverted"] = json!(inverted);

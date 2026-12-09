@@ -117,6 +117,11 @@ pub enum PluginParamKind {
         #[serde(default)]
         default: String,
     },
+    /// API 2, effect helpers only: a push button. It has no value: it takes no slot in the
+    /// flattened values and none in the texts, is not animatable and is no property of the
+    /// effect instance. Pressing it asks the plug-in ([`EffectPlugin::button`]), which may answer
+    /// with parameter values to set.
+    Button,
 }
 
 fn hundred() -> f64 {
@@ -139,8 +144,12 @@ impl PluginParamKind {
             PluginParamKind::Point { .. } => 2,
             PluginParamKind::Point3 { .. } => 3,
             PluginParamKind::Color { .. } => 4,
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => 0,
-            _ => 1,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => 0,
+            PluginParamKind::Slider { .. }
+            | PluginParamKind::Angle { .. }
+            | PluginParamKind::Checkbox { .. }
+            | PluginParamKind::Popup { .. }
+            | PluginParamKind::Layer => 1,
         }
     }
     /// Whether the parameter holds a string (it flattens to no `f64`s but one entry of
@@ -148,9 +157,33 @@ impl PluginParamKind {
     pub fn is_text(&self) -> bool {
         matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
     }
+    /// The manifest's name of the kind (`slider`, `button`, ...).
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            PluginParamKind::Slider { .. } => "slider",
+            PluginParamKind::Angle { .. } => "angle",
+            PluginParamKind::Checkbox { .. } => "checkbox",
+            PluginParamKind::Popup { .. } => "popup",
+            PluginParamKind::Point { .. } => "point",
+            PluginParamKind::Color { .. } => "color",
+            PluginParamKind::Point3 { .. } => "point3",
+            PluginParamKind::Layer => "layer",
+            PluginParamKind::Text { .. } => "text",
+            PluginParamKind::Hidden { .. } => "hidden",
+            PluginParamKind::Button => "button",
+        }
+    }
+    /// Whether the parameter is a push button ([`PluginParamKind::Button`]): no value, no
+    /// property.
+    pub fn is_button(&self) -> bool {
+        matches!(self, PluginParamKind::Button)
+    }
     /// Whether the kind needs plug-in API 2 (WebAssembly plug-ins can't carry it).
     pub fn needs_v2(&self) -> bool {
-        matches!(self, PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
+        matches!(
+            self,
+            PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button
+        )
     }
 }
 
@@ -390,6 +423,39 @@ pub struct ParamChange {
     pub budget: Option<std::time::Duration>,
 }
 
+/// The user pressed a button parameter ([`PluginParamKind::Button`]) of an effect instance
+/// ([`EffectPlugin::button`]): never sent while rendering.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ButtonPress {
+    /// The button's parameter id.
+    pub param: String,
+    /// The instance ([`PluginHost::instance_key`]).
+    pub instance_key: u64,
+    /// The current layer time, seconds.
+    pub time: f64,
+    /// The layer's size in layer pixels (the effect's layer bounds).
+    pub layer_size: [f64; 2],
+    /// The parameters' flattened values at `time`, as a render gets them, with points in layer
+    /// pixels (no buffer: offset 0, scale 1).
+    pub flat: Vec<f64>,
+    /// The text / hidden parameters' strings at `time`, as a render gets them.
+    pub texts: Vec<String>,
+    /// Composition frame rate.
+    pub frame_rate: f64,
+}
+
+/// What a plug-in answers a [`ButtonPress`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ButtonAnswer {
+    /// Set these parameters (a JSON object of parameter id → value in the units of
+    /// [`param_values`]; text and hidden parameters take a string). The host checks the whole
+    /// answer ([`strict_values`]) and sets nothing when one entry doesn't fit. `message` is shown
+    /// to the user.
+    SetParams { values: serde_json::Value, message: Option<String> },
+    /// Nothing to set.
+    Done,
+}
+
 /// [`set_param_change_timeout`] (milliseconds; 0 = not set).
 static CHANGE_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -434,7 +500,7 @@ pub fn param_values(m: &PluginManifest, params: &Params) -> serde_json::Map<Stri
                 None => *default,
             }),
             PluginParamKind::Layer => json!(v.and_then(Value::as_layer)),
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => continue,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => continue,
         };
         out.insert(p.id.clone(), j);
     }
@@ -454,55 +520,79 @@ pub const MAX_ANSWER_TEXT: usize = 16 << 20;
 /// [`MAX_ANSWER_TEXT`] are left out, and strings once [`MAX_ANSWER_TEXT`] bytes of them are
 /// taken; slider values are clamped to the slider's range. Anything but an object gives nothing.
 pub fn checked_values(m: &PluginManifest, raw: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
-    use serde_json::{Value as J, json};
     let Some(obj) = raw.as_object() else { return vec![] };
+    let mut out = vec![];
+    let mut text_left = MAX_ANSWER_TEXT;
+    for p in &m.params {
+        let Some(j) = obj.get(&p.id) else { continue };
+        if let Some(v) = checked_value(m, p, j, &mut text_left) {
+            out.push((p.id.clone(), v));
+        }
+    }
+    out
+}
+
+/// [`checked_values`] all or nothing, for the answer to a button ([`EffectPlugin::button`]):
+/// every entry of `raw` must name a parameter of `m` that has a value (not a button) and carry a
+/// value [`checked_values`] would keep; otherwise the whole answer is refused with the reason.
+pub fn strict_values(m: &PluginManifest, raw: &serde_json::Value) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let obj = raw.as_object().ok_or("the values are not an object of parameter ids")?;
+    let mut out = vec![];
+    let mut text_left = MAX_ANSWER_TEXT;
+    for (id, j) in obj {
+        let p = m.params.iter().find(|p| &p.id == id).ok_or_else(|| format!("the effect has no parameter `{id}`"))?;
+        if p.kind.is_button() {
+            return Err(format!("`{id}` is a button: it has no value"));
+        }
+        let v = checked_value(m, p, j, &mut text_left).ok_or_else(|| format!("the value of `{id}` does not fit a {} parameter", p.kind.type_name()))?;
+        out.push((id.clone(), v));
+    }
+    Ok(out)
+}
+
+/// One value of a plug-in's answer checked against its parameter `p` (see [`checked_values`]):
+/// `None` when it doesn't fit. `text_left` is what the answer may still set of strings.
+fn checked_value(m: &PluginManifest, p: &PluginParam, j: &serde_json::Value, text_left: &mut usize) -> Option<serde_json::Value> {
+    use serde_json::{Value as J, json};
     let num = |j: &J| j.as_f64().filter(|v| v.is_finite());
     let nums = |j: &J, n: &[usize]| -> Option<Vec<f64>> {
         let a = j.as_array().filter(|a| n.contains(&a.len()))?;
         a.iter().map(num).collect()
     };
-    let mut out = vec![];
-    let mut text_left = MAX_ANSWER_TEXT;
-    for p in &m.params {
-        let Some(j) = obj.get(&p.id) else { continue };
-        let v = match &p.kind {
-            PluginParamKind::Slider { min, max, .. } => num(j).map(|v| json!(v.clamp(*min, *max))),
-            PluginParamKind::Angle { .. } => num(j).map(|v| json!(v)),
-            PluginParamKind::Checkbox { .. } => j.as_bool().or_else(|| num(j).map(|v| v != 0.0)).map(|b| json!(b)),
-            PluginParamKind::Popup { options, .. } => num(j).filter(|v| v.fract() == 0.0 && *v >= 0.0 && *v < options.len() as f64).map(|v| json!(v as u64)),
-            PluginParamKind::Point { .. } => nums(j, &[2]).map(|v| json!(v)),
-            PluginParamKind::Point3 { .. } => nums(j, &[3]).map(|v| json!(v)),
-            PluginParamKind::Color { .. } => nums(j, &[3, 4]).map(|mut v| {
-                if v.len() == 3 {
-                    v.push(1.0);
-                }
-                json!(v)
-            }),
-            PluginParamKind::Layer => match j {
-                J::Null => Some(J::Null),
-                _ => match num(j) {
-                    Some(-1.0) => Some(J::Null),
-                    Some(v) if v >= 0.0 && v.fract() == 0.0 && v < 9.0e15 => Some(json!(v as u64)),
-                    _ => None,
-                },
+    match &p.kind {
+        PluginParamKind::Slider { min, max, .. } => num(j).map(|v| json!(v.clamp(*min, *max))),
+        PluginParamKind::Angle { .. } => num(j).map(|v| json!(v)),
+        PluginParamKind::Checkbox { .. } => j.as_bool().or_else(|| num(j).map(|v| v != 0.0)).map(|b| json!(b)),
+        PluginParamKind::Popup { options, .. } => num(j).filter(|v| v.fract() == 0.0 && *v >= 0.0 && *v < options.len() as f64).map(|v| json!(v as u64)),
+        PluginParamKind::Point { .. } => nums(j, &[2]).map(|v| json!(v)),
+        PluginParamKind::Point3 { .. } => nums(j, &[3]).map(|v| json!(v)),
+        PluginParamKind::Color { .. } => nums(j, &[3, 4]).map(|mut v| {
+            if v.len() == 3 {
+                v.push(1.0);
+            }
+            json!(v)
+        }),
+        PluginParamKind::Layer => match j {
+            J::Null => Some(J::Null),
+            _ => match num(j) {
+                Some(-1.0) => Some(J::Null),
+                Some(v) if v >= 0.0 && v.fract() == 0.0 && v < 9.0e15 => Some(json!(v as u64)),
+                _ => None,
             },
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => match j.as_str() {
-                Some(s) if s.len() <= text_left => {
-                    text_left -= s.len();
-                    Some(json!(s))
-                }
-                Some(s) => {
-                    log::warn!("plug-in `{}`: `{}` ({} bytes) is left out: an answer sets at most {MAX_ANSWER_TEXT} bytes of text", m.id, p.id, s.len());
-                    None
-                }
-                None => None,
-            },
-        };
-        if let Some(v) = v {
-            out.push((p.id.clone(), v));
-        }
+        },
+        PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => match j.as_str() {
+            Some(s) if s.len() <= *text_left => {
+                *text_left -= s.len();
+                Some(json!(s))
+            }
+            Some(s) => {
+                log::warn!("plug-in `{}`: `{}` ({} bytes) is left out: an answer sets at most {MAX_ANSWER_TEXT} bytes of text", m.id, p.id, s.len());
+                None
+            }
+            None => None,
+        },
+        PluginParamKind::Button => None,
     }
-    out
 }
 
 /// Whether any registered plug-in declared [`EffectPlugin::notify_params`] (when none did, edits
@@ -631,6 +721,13 @@ pub trait EffectPlugin: Send + Sync {
     fn param_changed(&self, _change: &ParamChange) -> Result<Vec<(String, serde_json::Value)>, String> {
         Ok(vec![])
     }
+    /// The user pressed button parameter `press.param` ([`PluginParamKind::Button`]; Effect
+    /// Controls, or `effect.pluginButton` over automation). The host waits for the answer and
+    /// applies it as one undo step at the current time. An error is shown to the user. Default:
+    /// the plug-in does not answer buttons.
+    fn button(&self, _press: &ButtonPress) -> Result<ButtonAnswer, String> {
+        Err(format!("{} does not answer buttons", self.manifest().name))
+    }
 }
 
 static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
@@ -685,7 +782,8 @@ fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
 
-fn param_spec(p: &PluginParam) -> ParamSpec {
+/// The property of a plug-in parameter; `None` for a button, which has none.
+fn param_spec(p: &PluginParam) -> Option<ParamSpec> {
     let (default, ui) = match &p.kind {
         PluginParamKind::Slider { default, min, max, slider_min, slider_max, decimals, integer } => (
             Value::Scalar(*default),
@@ -706,8 +804,9 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
         PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
+        PluginParamKind::Button => return None,
     };
-    ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui }
+    Some(ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui })
 }
 
 /// Register a plug-in effect: it appears in Effects & Presets under its category and is
@@ -735,7 +834,7 @@ pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectS
         id: leak(&m.id),
         name: leak(&m.name),
         category: leak(&m.category),
-        params: m.params.iter().map(param_spec).collect(),
+        params: m.params.iter().filter_map(param_spec).collect(),
         render: TRAMPOLINES[slot],
         gpu: false,
         float: true,
@@ -836,8 +935,9 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
             PluginParamKind::Checkbox { .. } => out.push(if v.map(Value::as_bool).unwrap_or(false) { 1.0 } else { 0.0 }),
             PluginParamKind::Popup { .. } => out.push(v.map(Value::as_enum).unwrap_or(0) as f64),
             PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => {}
-            _ => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
+            // (a button has no value: it takes no slot)
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => {}
+            PluginParamKind::Slider { .. } | PluginParamKind::Angle { .. } => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
         }
     }
     out
@@ -1041,6 +1141,67 @@ mod notify_tests {
         assert_eq!(ids, ["h1", "h3"]);
         // One string over the limit is left out.
         assert!(checked_values(&man, &json!({"h1": big(MAX_ANSWER_TEXT + 1)})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Inert(PluginManifest);
+
+    impl EffectPlugin for Inert {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Sliders `a` and `b` with button `go` between them, then text `t` and button `end`.
+    fn m(id: &str) -> PluginManifest {
+        serde_json::from_value(json!({"api": 2, "id": id, "name": "Buttons", "category": "Test", "params": [
+            {"id": "a", "name": "A", "type": "slider", "default": 1},
+            {"id": "go", "name": "Go", "type": "button"},
+            {"id": "b", "name": "B", "type": "slider", "default": 2},
+            {"id": "t", "name": "T", "type": "text", "default": "x"},
+            {"id": "end", "name": "End", "type": "button"}
+        ]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_button_takes_no_slot_and_is_no_property() {
+        let man = m("org.test.button.slots");
+        let mut params = Params::default();
+        params.values.insert("a".into(), Value::Scalar(3.0));
+        params.values.insert("b".into(), Value::Scalar(4.0));
+        let flat = flatten_params(&man, &params, [0.0; 2], 1.0);
+        let texts = flatten_texts(&man, &params);
+        // The sliders sit where they would without the buttons (saved projects store them so).
+        let without: PluginManifest = PluginManifest { params: man.params.iter().filter(|p| !p.kind.is_button()).cloned().collect(), ..man.clone() };
+        assert_eq!(flat, flatten_params(&without, &params, [0.0; 2], 1.0));
+        assert_eq!(texts, flatten_texts(&without, &params));
+        let pp = PluginParams { manifest: &man, flat: &flat, texts: &texts };
+        assert_eq!((pp.f("a"), pp.f("b"), pp.text("t")), (3.0, 4.0, "x"));
+        assert!(!param_values(&man, &params).contains_key("go"));
+        let spec = register_plugin(Arc::new(Inert(man))).unwrap();
+        assert!(spec.params.iter().all(|p| p.id != "go" && p.id != "end"));
+        assert_eq!(spec.params.len(), 3);
+    }
+
+    #[test]
+    fn a_button_answer_is_all_or_nothing() {
+        let man = m("org.test.button.strict");
+        let ok = strict_values(&man, &json!({"a": 5, "t": "y"})).unwrap();
+        assert_eq!(ok, vec![("a".to_string(), json!(5.0)), ("t".to_string(), json!("y"))]);
+        for bad in [json!({"a": 5, "zz": 1}), json!({"a": 5, "b": "lots"}), json!({"a": 5, "go": 1}), json!({"t": 3}), json!([1, 2])] {
+            assert!(strict_values(&man, &bad).is_err(), "{bad}");
+        }
+        // The lenient check of parameter changes still keeps what fits.
+        assert_eq!(checked_values(&man, &json!({"a": 5, "zz": 1, "go": 1})), vec![("a".to_string(), json!(5.0))]);
     }
 }
 

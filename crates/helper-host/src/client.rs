@@ -15,13 +15,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams, checked_values};
+use effectcraft_effects::plugin::{
+    ButtonAnswer, ButtonPress, EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParams, checked_values,
+};
 
 use crate::blocklist;
 use crate::frames::Exchange;
 use crate::protocol::{
-    FEATURE_MASKS, FEATURE_PARAM_CHANGED, HELPER_ARG, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, bounded_masks,
-    feature_list, parse_reply, request_line,
+    FEATURE_MASKS, FEATURE_PARAM_CHANGED, HELPER_ARG, HOST_FEATURES, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request,
+    bounded_masks, feature_list, parse_reply, request_line,
 };
 
 /// How deep renders through one helper may nest (an effect asking for its input, which another
@@ -540,10 +542,14 @@ impl Helper {
     /// one that is running, else a free slot, else a new slot while there are fewer than
     /// `max_processes`; otherwise wait.
     fn take_turn(&self) -> Result<TurnGuard<'_>, String> {
-        let me = std::thread::current().id();
         // Bounded, so a thread that can't get a process (the holders waiting for work that a
         // blocked thread pool would have to do) fails instead of hanging forever.
-        let limit = load_timeout();
+        self.take_turn_for(load_timeout())
+    }
+
+    /// [`Helper::take_turn`], waiting at most `limit` for a process.
+    fn take_turn_for(&self, limit: Duration) -> Result<TurnGuard<'_>, String> {
+        let me = std::thread::current().id();
         let deadline = Instant::now().checked_add(limit);
         let mut p = lock(&self.pool);
         loop {
@@ -763,7 +769,8 @@ impl Helper {
         };
         let mut c = Conn { child, input, written, rx, exchange, top: 0, last_used: Instant::now(), generation, loaded: vec![], failed: vec![], unacked: 0 };
         let frames = c.exchange.path().to_string_lossy().into_owned();
-        match c.call(&Request::Hello { version: PROTOCOL_VERSION, frames }, load_timeout()) {
+        let features = HOST_FEATURES.iter().map(|f| f.to_string()).collect();
+        match c.call(&Request::Hello { version: PROTOCOL_VERSION, frames, features }, load_timeout()) {
             Ok(Reply::Hello { version, name, helper_version, loads, max_processes, features }) if version == PROTOCOL_VERSION => {
                 self.max_processes.store(clamp_processes(max_processes.as_ref()), Ordering::Relaxed);
                 let mut i = lock(&self.info);
@@ -872,6 +879,41 @@ impl Helper {
         Err(broken)
     }
 
+    /// Ask the helper about a button press ([`Request::Button`]) as a render asks: the process
+    /// is started when none runs and one that breaks is stopped (the caller charges the effect).
+    /// The wait for a free process and the answer are each bounded by [`edit_timeout`]: the user
+    /// waits for it. A render callback the helper asks meanwhile is answered with nothing (so the
+    /// conversation stays in step) and fails the press.
+    fn button(&self, req: &Request) -> Result<ButtonAnswer, Failure> {
+        let limit = edit_timeout();
+        let turn = self.take_turn_for(limit).map_err(Failure::Refused)?;
+        self.with_conn(&turn.slot, turn.fresh, |c| {
+            let start = Instant::now();
+            c.send(req, limit)?;
+            let mut asked: Option<&'static str> = None;
+            loop {
+                let left = limit.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(Failure::Broken(format!("the helper did not answer within {} s", limit.as_secs_f64())));
+                }
+                let (op, answer) = match c.recv(left)? {
+                    Reply::SetParams { values, message, .. } => {
+                        return button_result(asked, ButtonAnswer::SetParams { values: values.unwrap_or(serde_json::Value::Null), message });
+                    }
+                    Reply::Done => return button_result(asked, ButtonAnswer::Done),
+                    Reply::Error { message } => return Err(Failure::Refused(message)),
+                    Reply::InputAt { .. } => ("input_at", Request::Image { image: None }),
+                    Reply::LayerInput { .. } => ("layer_input", Request::Image { image: None }),
+                    Reply::ParamsAt { .. } => ("params_at", Request::Params { values: None }),
+                    Reply::LayerMasks { .. } => ("layer_masks", Request::Masks { masks: None }),
+                    other => return Err(Failure::Broken(format!("unexpected reply to button: {other:?}"))),
+                };
+                asked.get_or_insert(op);
+                c.send(&answer, limit.saturating_sub(start.elapsed()))?;
+            }
+        })
+    }
+
     /// Ask a [`Request::Padding`].
     fn padding(&self, req: &Request) -> Result<u32, String> {
         let turn = self.take_turn()?;
@@ -960,6 +1002,17 @@ impl Helper {
                 }
             })
         })
+    }
+}
+
+/// The result of a button press whose final answer was `answer`: refused when the helper asked
+/// for render data (`asked`, the callback) on the way, which a button may not.
+fn button_result(asked: Option<&str>, answer: ButtonAnswer) -> Result<ButtonAnswer, Failure> {
+    match asked {
+        Some(op) => {
+            Err(Failure::Refused(format!("the helper asked for render data (`{op}`) while answering a button, which it may not; its answer was not applied")))
+        }
+        None => Ok(answer),
     }
 }
 
@@ -1074,6 +1127,37 @@ impl EffectPlugin for HelperEffect {
         };
         let values = self.helper.param_changed(&req, change.budget).map_err(|e| format!("{}: {e}", self.manifest.name))?;
         Ok(checked_values(&self.manifest, &values))
+    }
+
+    fn button(&self, press: &ButtonPress) -> Result<ButtonAnswer, String> {
+        let (id, name) = (&self.manifest.id, &self.manifest.name);
+        if blocklist::is_blocked(id) {
+            return Err(format!(
+                "{name} is turned off: it stopped its helper {} times (Effect ▸ Scan for Effect Helpers with retry turns it back on)",
+                blocklist::CRASH_LIMIT
+            ));
+        }
+        if !self.manifest.params.iter().any(|p| p.id == press.param && p.kind.is_button()) {
+            return Err(format!("{name} has no button `{}`", press.param));
+        }
+        let req = Request::Button {
+            effect: id.clone(),
+            instance: press.instance_key,
+            param: press.param.clone(),
+            time: press.time,
+            layer_size: press.layer_size,
+            flat: press.flat.clone(),
+            texts: press.texts.clone(),
+            frame_rate: press.frame_rate,
+        };
+        match self.helper.button(&req) {
+            Ok(a) => Ok(a),
+            Err(Failure::Refused(e)) => Err(format!("{name}: {e}")),
+            Err(Failure::Broken(e)) => {
+                blocklist::note_crash(id);
+                Err(format!("{name}: the effect helper failed: {e}"))
+            }
+        }
     }
 
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {

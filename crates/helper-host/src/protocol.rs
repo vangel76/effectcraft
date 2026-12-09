@@ -122,7 +122,15 @@ pub struct RenderRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     /// First message: the protocol version and the frame exchange file to open (read + write).
-    Hello { version: u32, frames: String },
+    /// `features`: the protocol extensions this EffectCraft understands ([`HOST_FEATURES`]); a
+    /// helper offers parameters of those extensions (a `button`) only when they are listed.
+    /// Helpers from before it ignore the field.
+    Hello {
+        version: u32,
+        frames: String,
+        #[serde(default)]
+        features: Vec<String>,
+    },
     /// List the effects the helper offers → [`Reply::Effects`].
     Describe,
     /// Load more effects from a file or folder the user picked → [`Reply::Effects`] (only the
@@ -167,6 +175,24 @@ pub enum Request {
         values: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
         texts: Vec<String>,
+    },
+    /// The user pressed button parameter `param` (a manifest parameter of type `button`; only
+    /// sent by an EffectCraft that lists [`FEATURE_BUTTON`] in its `hello`) → [`Reply::SetParams`]
+    /// (applied all or nothing, as one undo step at `time`), [`Reply::Done`] or [`Reply::Error`].
+    /// `time`, `layer_size`, `flat`, `texts` and `frame_rate` as in [`RenderRequest`], except that
+    /// points are in layer pixels (there is no buffer). No render callbacks may be asked while it
+    /// is answered. Sent between renders, never into one.
+    Button {
+        effect: String,
+        instance: u64,
+        param: String,
+        /// Layer time, seconds.
+        time: f64,
+        layer_size: [f64; 2],
+        flat: Vec<f64>,
+        #[serde(default)]
+        texts: Vec<String>,
+        frame_rate: f64,
     },
     /// The effect instance is gone; the helper may free what it keeps for it. No reply.
     Destroy { instance: u64 },
@@ -223,6 +249,13 @@ pub const FEATURE_PARAM_CHANGED: &str = "param_changed";
 /// The `hello` feature of helpers that take masks ([`RemoteEffect::masks`],
 /// [`Reply::LayerMasks`]).
 pub const FEATURE_MASKS: &str = "masks";
+
+/// The `hello` feature of an EffectCraft that sends [`Request::Button`] for manifest parameters
+/// of type `button`.
+pub const FEATURE_BUTTON: &str = "button";
+
+/// What this EffectCraft announces in its [`Request::Hello`] (`features`).
+pub const HOST_FEATURES: [&str; 1] = [FEATURE_BUTTON];
 
 /// The feature names in a helper's `hello` (`features`): the strings of an array, at most 64,
 /// each at most 64 bytes; anything else is ignored.
@@ -286,17 +319,23 @@ pub enum Reply {
         param: String,
         time: f64,
     },
-    /// The render finished; the result is in the request's frame.
+    /// The render finished; the result is in the request's frame. (Also the answer to a
+    /// [`Request::Button`] that sets nothing.)
     Done,
     /// Answer to [`Request::ParamChanged`]: parameter values to set with the user's change
     /// (only those the helper changes, same units; ids that aren't the effect's, values of the
     /// wrong type and numbers that aren't finite are ignored). `ui` (per-parameter UI state such
     /// as `{"p12": {"enabled": false}}`) is accepted and ignored for now.
+    ///
+    /// Also an answer to [`Request::Button`]: there the values are checked all or nothing (one
+    /// unknown id or value of the wrong type and none is set), and `message` is shown to the user.
     SetParams {
         #[serde(default)]
         values: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ui: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// The request failed (the helper keeps running).
     Error {

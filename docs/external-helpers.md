@@ -17,7 +17,7 @@ and carries on. See [ADR 0001](adr/0001-external-effect-helpers.md) for why.
 | Load more plug-ins | Effect ▸ Load Plug-ins Through Helper… (`effect.helpers.load {path}`) hands a file or folder to the helpers that accept it (an OpenFX helper takes `.ofx` plug-ins and `.ofx.bundle` folders). |
 | Inspect | `effect.helpers.list` → `{helpers: [{program, name, version, loads, running, processes, max_processes, effects, restarts, error, features}], blocked}` (`processes` is how many processes run now, `max_processes` how many the helper allows, `features` the [extensions](#extensions) it announced); `effect.plugins.list` shows each effect's `source` (`helper: …`) and last render `error`. |
 | Errors | A failed render leaves the frame as it was and puts ⚠ after the effect's name in Effect Controls (hover for the message). The next render starts the helper again. An effect that stops its helper 3 times is turned off and listed in `helper_blocklist.txt` in the settings folder; the 3 stops are counted per effect across all processes of the helper (see [Parallel rendering](#parallel-rendering)), not per process. `effect.helpers.scan {"retry": true}` turns it back on. A helper that restarts 5 times in a minute (counted over all its processes) stays off until the next scan. |
-| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, fractions allowed, default 2, at most 600). A helper idle for 30 s is pinged before it is used again. |
+| Timeouts | `EFFECTCRAFT_HELPER_TIMEOUT` (seconds per render step, default 120), `EFFECTCRAFT_HELPER_LOAD_TIMEOUT` (start-up, describe, load; default 600) and `EFFECTCRAFT_HELPER_EDIT_TIMEOUT` (seconds one command waits for [`param_changed`](#parameter-changes) answers in all, and for the answer to a [button](#buttons); fractions allowed, default 2, at most 600). A helper idle for 30 s is pinged before it is used again. |
 
 Helpers are not available in the web build.
 
@@ -64,12 +64,13 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"hello","version":1,"frames":"<path>"}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) lists the [extensions](#extensions) the helper understands. A different `version` means EffectCraft won't use the helper. |
+| `{"op":"hello","version":1,"frames":"<path>","features":["button"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
 | `{"op":"describe"}` | `{"op":"effects","effects":[{"manifest":{…},"padding":true,"notify_params":["p114"],"masks":true}],"errors":["…"]}` | `manifest` is a [plug-in API 2 manifest](plugins.md#plug-in-api-2-native-plug-ins) (id, name, category, params). `padding: true` means EffectCraft asks `padding` before each render. `notify_params` (optional): see [Parameter changes](#parameter-changes). `masks: true` (optional): see [Masks](#masks). |
 | `{"op":"load","path":"…"}` | `effects` (only the new ones) or `error` | A file or folder the user picked. Replayed after a restart. |
 | `{"op":"padding","effect":"…","instance":7,"time":1.0,"scale":1.0,"layer_size":[w,h],"flat":[…],"texts":[…]}` | `{"op":"padding","pixels":3}` | Transparent pixels to add on each side before the render (at most 4096). With [masks](#masks), also `"masks":[…]`. |
 | `{"op":"render","effect":"…","instance":7,"time":1.0,"frame":<image ref>,"layer_size":[w,h],"flat":[…],"texts":[…],"frame_rate":30,"frame_range":[0,10]}` | callbacks, then `{"op":"done"}` or `{"op":"error","message":"…"}` | Process `frame` in place: read it, write the result to the same ref, reply `done`. `flat` / `texts` are the parameter values flattened by plug-in API 2 rules. `instance` identifies the applied effect (stable across frames). `frame_range` is the layer's source range in layer-time seconds, or `null`. With [masks](#masks), also `"masks":[…]`. |
 | `{"op":"param_changed","effect":"…","instance":7,"param":"p114","time":1.0,"layer_size":[w,h],"values":{…},"texts":[…]}` | `{"op":"set_params","values":{"p3":[1,0.4,0,1],"p4":36}}` or `error` | The user changed a parameter listed in `notify_params`; only to helpers with the `param_changed` [extension](#extensions). See [Parameter changes](#parameter-changes). |
+| `{"op":"button","effect":"…","instance":7,"param":"loadFromFile","time":1.0,"layer_size":[w,h],"flat":[…],"texts":[…],"frame_rate":25}` | `{"op":"set_params","values":{…},"message":"…"}`, `{"op":"done"}` or `error` | The user pressed a `button` parameter; only from an EffectCraft that announced `button`. See [Buttons](#buttons). |
 | `{"op":"destroy","instance":7}` | none | The instance is gone; free what it holds. Not sent by EffectCraft yet (see [Parallel rendering](#parallel-rendering)). |
 | `{"op":"ping"}` | `{"op":"pong"}` | Heartbeat. |
 | `{"op":"shutdown"}` | none | Exit. |
@@ -97,10 +98,17 @@ EffectCraft uses an extension only with helpers that list it, so a helper withou
 with an empty list) is spoken to exactly as described above; the protocol version stays 1.
 Entries EffectCraft doesn't know are ignored, as is anything that isn't an array of strings.
 
-| Feature | What it adds |
-|---|---|
-| `param_changed` | [Parameter changes](#parameter-changes): `notify_params` in `describe` / `load`, the `param_changed` request and the `set_params` reply. |
-| `masks` | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
+EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button"]`.
+Some extensions add manifest parameter types, and a manifest with a type EffectCraft doesn't know
+fails as a whole. A helper should therefore offer such parameters only when EffectCraft lists
+the extension; an older EffectCraft sends no `features`, and then the helper describes its
+effects without them. Helpers that don't read the field are unaffected (they ignore it).
+
+| Feature | Announced by | What it adds |
+|---|---|---|
+| `param_changed` | helper | [Parameter changes](#parameter-changes): `notify_params` in `describe` / `load`, the `param_changed` request and the `set_params` reply. |
+| `masks` | helper | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
+| `button` | EffectCraft | [Buttons](#buttons): the manifest parameter type `button`, the `button` request, its `set_params` / `done` reply. |
 
 ### Parameter changes
 
@@ -157,6 +165,51 @@ values, a "link" checkbox, a mode menu that resets dependent controls. A helper 
 Rust helpers built on `serve` announce `param_changed` and answer it with
 `EffectPlugin::notify_params` / `EffectPlugin::param_changed` of their effects (see
 [plug-ins](plugins.md)).
+
+### Buttons
+
+A helper may give an effect push buttons, for example "Load Values from File", which reads a
+file and fills the effect's sliders from it. It does so only when EffectCraft's `hello` lists
+`button`.
+
+- **Manifest.** `{"id": "loadFromFile", "name": "Load Values from File", "type": "button"}`. A
+  button has no value: it takes no slot in `flat` and none in `texts` (every other parameter
+  keeps its position, which saved projects rely on), is not animatable and is no property of the
+  effect (no keyframes, no expression, not in the timeline). Effect Controls shows it as a button
+  in its place among the parameters. WebAssembly plug-ins can't have buttons: a WebAssembly
+  manifest with one is refused.
+- **Request.** Pressing it (in Effect Controls, or `effect.pluginButton {layer, effect, param}`
+  over automation, scripts and the command line) sends `button` with the button's `param`, the
+  `instance` (as renders have it), the current layer `time` and `layer_size`, and `flat` / `texts`
+  / `frame_rate` as a render at that time gets them, expressions included. There is no buffer, so
+  points in `flat` are in layer pixels.
+- **Answer.** Exactly one of:
+  - `{"op":"set_params","values":{"ev":1.0,"kelvin":3000,"file":"P:/x.exr","tint":[1,0.5,0.2,1]},"message":"optional text for the user"}`:
+    `values` maps parameter ids to new values in the units of [parameter changes](#parameter-changes)
+    (numbers for sliders, angles, popups (0-based) and checkboxes (`0` / `1` or a bool), arrays
+    for colours, points and point3, strings for text and hidden parameters, the layer id or `null`
+    for layers). EffectCraft checks the whole answer first: an id the effect doesn't have, a
+    button's id, a value of the wrong type or shape, a number that isn't finite, a popup index out
+    of range or a layer that isn't in the comp refuses it as a whole, and nothing is set (the
+    reason is shown). Slider values are clamped to the slider range. Otherwise every value is set
+    at the current time as **one undo step**; an animated parameter gets a keyframe there, as an
+    edit in Effect Controls does. Setting them sends no `param_changed`.
+  - `{"op":"done"}`: nothing to set.
+  - `{"op":"error","message":"…"}`: shown to the user; nothing is set.
+
+  `message` and the error are shown to the user and returned by `effect.pluginButton`
+  (`{effect, param, applied: [ids], message}`; an error fails the command).
+- **No callbacks.** A button is not a render: the helper may not ask `input_at`, `layer_input`,
+  `params_at` or `layer_masks` while it answers. If it does, EffectCraft answers with nothing
+  (`null`) so the conversation stays in step, and refuses the press when the final answer comes.
+- **Time and restarts.** The press waits for a free process at most `EFFECTCRAFT_HELPER_EDIT_TIMEOUT`
+  (default 2 s) and for the answer as long again: the user is waiting. Otherwise it is treated like
+  a render: a helper that isn't running is started (start-up has the load timeout), and one that
+  exits, misses the time or answers anything else is stopped and counts towards turning the
+  effect off. A turned-off effect's buttons answer with that message.
+
+Rust helpers built on `serve` read EffectCraft's features with `Provider::hello` and answer
+presses with `EffectPlugin::button` of their effects.
 
 ### Masks
 

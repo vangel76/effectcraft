@@ -13,7 +13,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginParams};
+use effectcraft_effects::plugin::{ButtonAnswer, ButtonPress, EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginParams};
 
 use crate::frames::Exchange;
 use crate::protocol::{FEATURE_MASKS, FEATURE_PARAM_CHANGED, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line};
@@ -57,6 +57,11 @@ pub trait Provider {
     }
     /// The effect instance is gone.
     fn destroy(&mut self, _instance: u64) {}
+    /// What EffectCraft announced in its `hello` (`features`, such as `button`), before
+    /// [`Provider::effects`] is asked: a helper offers parameters of an extension (a `button`)
+    /// only when EffectCraft understands it, since an unknown parameter type fails the effect's
+    /// whole manifest there. Empty for an EffectCraft from before the extensions.
+    fn hello(&mut self, _host_features: &[String]) {}
     /// The protocol extensions announced in `hello` (`features`). The default is everything
     /// [`serve`] implements: `param_changed` goes to [`EffectPlugin::param_changed`] for the
     /// parameters in [`EffectPlugin::notify_params`]; `masks` passes masks to effects that want them
@@ -139,7 +144,7 @@ impl Server<'_> {
     /// Answer one request (anything but `shutdown`).
     fn handle(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Hello { version, frames } => {
+            Request::Hello { version, frames, features } => {
                 if version != PROTOCOL_VERSION {
                     return self.send(&Reply::Error { message: format!("this helper speaks protocol {PROTOCOL_VERSION}, not {version}") });
                 }
@@ -147,6 +152,7 @@ impl Server<'_> {
                     Ok(x) => self.exchange = Some(x),
                     Err(e) => return self.send(&Reply::Error { message: format!("can't open the frame exchange file: {e}") }),
                 }
+                self.provider.hello(&features);
                 let (name, helper_version, loads) = (self.provider.name(), self.provider.version(), self.provider.loads());
                 let max_processes = Some(self.provider.max_processes()).filter(|n| *n > 1).map(serde_json::Value::from);
                 let features = Some(self.provider.features()).filter(|f| !f.is_empty()).map(|f| serde_json::json!(f));
@@ -179,7 +185,18 @@ impl Server<'_> {
                 };
                 let change = ParamChange { param, instance_key: instance, time, layer_size, values, texts, budget: None };
                 match e.param_changed(&change) {
-                    Ok(v) => self.send(&Reply::SetParams { values: Some(serde_json::Value::Object(v.into_iter().collect())), ui: None }),
+                    Ok(v) => self.send(&Reply::SetParams { values: Some(serde_json::Value::Object(v.into_iter().collect())), ui: None, message: None }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
+            Request::Button { effect, instance, param, time, layer_size, flat, texts, frame_rate } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let press = ButtonPress { param, instance_key: instance, time, layer_size, flat, texts, frame_rate };
+                match e.button(&press) {
+                    Ok(ButtonAnswer::SetParams { values, message }) => self.send(&Reply::SetParams { values: Some(values), ui: None, message }),
+                    Ok(ButtonAnswer::Done) => self.send(&Reply::Done),
                     Err(message) => self.send(&Reply::Error { message }),
                 }
             }

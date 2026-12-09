@@ -744,7 +744,17 @@ pub(super) fn group_rows(
     actions: &mut Actions,
 ) {
     let t = app.tokens;
+    // A plug-in effect's buttons are no properties: they come from its manifest, each drawn
+    // before the parameter that follows it there.
+    let mut buttons = if depth == 0 && fx.path.is_empty() { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
     for c in &g.children {
+        if let Node::Prop(pr) = c {
+            let before: Vec<PluginButton> = buttons.iter().filter(|b| b.next.as_deref() == Some(pr.match_id.as_str())).cloned().collect();
+            buttons.retain(|b| b.next.as_deref() != Some(pr.match_id.as_str()));
+            for b in &before {
+                button_row(app, ui, layer.id.0, b, rect, y, actions);
+            }
+        }
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
             Node::Prop(pr) => {
@@ -808,5 +818,54 @@ pub(super) fn group_rows(
                 }
             }
         }
+    }
+    // The buttons after the last parameter (or before one this instance doesn't have).
+    for b in &buttons {
+        button_row(app, ui, layer.id.0, b, rect, y, actions);
+    }
+}
+
+/// A button parameter of a plug-in effect (an effect helper's `button`).
+#[derive(Clone)]
+struct PluginButton {
+    /// The effect instance (its group's uid).
+    effect: u64,
+    id: String,
+    name: String,
+    /// The parameter after it in the manifest (`None`: it comes last).
+    next: Option<String>,
+}
+
+/// The buttons of plug-in effect `effect` (instance `uid`), in manifest order.
+fn plugin_buttons(effect: &str, uid: u64) -> Vec<PluginButton> {
+    let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect) else { return vec![] };
+    let params = &pl.manifest().params;
+    let mut out = vec![];
+    for (i, b) in params.iter().enumerate().filter(|(_, q)| q.kind.is_button()) {
+        let next = params.iter().skip(i + 1).find(|q| !q.kind.is_button()).map(|q| q.id.clone());
+        out.push(PluginButton { effect: uid, id: b.id.clone(), name: b.name.clone(), next });
+    }
+    out
+}
+
+/// One plug-in button's row below `*y` (which it advances): pressing it (click, or Enter / Space
+/// with the keyboard focus on it) runs `effect.pluginButton`, which shows the plug-in's message
+/// or error.
+fn button_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, layer: u64, b: &PluginButton, rect: Rect, y: &mut f32, actions: &mut Actions) {
+    let effect = b.effect;
+    let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
+    *y += ROW;
+    if r.max.y < rect.min.y || r.min.y > rect.max.y {
+        return;
+    }
+    let t = app.tokens;
+    let width = ui.painter().layout_no_wrap(b.name.clone(), Tokens::medium(12.0), t.text).size().x + 24.0;
+    let br = Rect::from_min_size(pos2(r.min.x + PARAM_NAME_X, r.center().y - 9.0), vec2(width.clamp(60.0, (r.width() - PARAM_NAME_X - 8.0).max(60.0)), 18.0));
+    // (the label is the plug-in's own text: it is shown as the plug-in gives it)
+    let resp = widgets::text_button(ui, br, &b.name, false, &t, egui::Id::unique(("ec-plugin-button", effect, b.id.as_str())));
+    app.auto.add_response(&format!("effectControls.effect.{effect}.button.{}", b.id), &resp, &b.name);
+    if resp.clicked() {
+        actions.push(("prop.select".into(), json!({"layer": layer, "prop": effect})));
+        actions.push(("effect.pluginButton".into(), json!({"layer": layer, "effect": effect, "param": b.id})));
     }
 }
