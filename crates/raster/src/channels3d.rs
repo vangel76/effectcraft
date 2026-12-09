@@ -223,6 +223,13 @@ impl AuxChannels {
     /// green, blue and alpha. `None` when the layer has no channel here or a plane is not the
     /// planes' size.
     pub fn layer_image(&self, layer: &str) -> Option<crate::Image> {
+        Some(self.layer_planes(layer)?.to_image())
+    }
+
+    /// The planes OpenEXR layer `layer` maps into red, green, blue and alpha, as
+    /// [`AuxChannels::layer_image`] maps them, without copying them: sample them where only some
+    /// of the picture is needed. `None` as for `layer_image`.
+    pub fn layer_planes(&self, layer: &str) -> Option<LayerPlanes<'_>> {
         let all = self.layer_channels(layer);
         if all.is_empty() {
             return None;
@@ -246,12 +253,72 @@ impl AuxChannels {
             }
         };
         let planes = [plane(slots[0])?, plane(slots[1])?, plane(slots[2])?, plane(slots[3])?];
-        let mut img = crate::Image::new(self.width, self.height);
-        for (k, px) in img.data.iter_mut().enumerate() {
-            let v = |c: usize, empty: f32| planes[c].map_or(empty, |p| p[k]);
-            *px = [v(0, 0.0), v(1, 0.0), v(2, 0.0), v(3, 1.0)];
+        Some(LayerPlanes { width: self.width, height: self.height, planes })
+    }
+}
+
+/// One OpenEXR layer's planes as red, green, blue and alpha ([`AuxChannels::layer_planes`]):
+/// read like an [`crate::Image`] of the planes' size whose pixels are made when asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerPlanes<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Red, green, blue, alpha; `None` where the layer has no channel for it (a colour is then
+    /// 0, alpha 1). Every plane holds `width × height` values.
+    planes: [Option<&'a [f32]>; 4],
+}
+
+impl LayerPlanes<'_> {
+    /// The pixel at (`x`, `y`); transparent black outside, as [`crate::Image::get`].
+    #[inline]
+    pub fn get(&self, x: i64, y: i64) -> crate::Px {
+        if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
+            return [0.0; 4];
         }
-        Some(img)
+        self.at(y as usize * self.width as usize + x as usize)
+    }
+
+    /// The pixel at index `k` (row-major), which must lie inside.
+    #[inline]
+    fn at(&self, k: usize) -> crate::Px {
+        let v = |c: usize, empty: f32| self.planes[c].map_or(empty, |p| p.get(k).copied().unwrap_or(empty));
+        [v(0, 0.0), v(1, 0.0), v(2, 0.0), v(3, 1.0)]
+    }
+
+    /// [`crate::Image::sample_bilinear`] of these pixels, the same arithmetic.
+    #[inline]
+    pub fn sample_bilinear(&self, x: f64, y: f64) -> crate::Px {
+        let fx = x - 0.5;
+        let fy = y - 0.5;
+        let x0 = fx.floor();
+        let y0 = fy.floor();
+        let tx = (fx - x0) as f32;
+        let ty = (fy - y0) as f32;
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let a = self.get(x0, y0);
+        let b = self.get(x0 + 1, y0);
+        let c = self.get(x0, y0 + 1);
+        let d = self.get(x0 + 1, y0 + 1);
+        let mut o = [0.0; 4];
+        for i in 0..4 {
+            let top = a[i] + (b[i] - a[i]) * tx;
+            let bot = c[i] + (d[i] - c[i]) * tx;
+            o[i] = top + (bot - top) * ty;
+        }
+        o
+    }
+
+    /// All of it as a picture ([`AuxChannels::layer_image`]).
+    pub fn to_image(&self) -> crate::Image {
+        use rayon::prelude::*;
+        let mut img = crate::Image::new(self.width, self.height);
+        let w = self.width.max(1) as usize;
+        img.rows_mut().for_each(|(y, row)| {
+            for (x, px) in row.iter_mut().enumerate() {
+                *px = self.at(y * w + x);
+            }
+        });
+        img
     }
 }
 

@@ -356,9 +356,10 @@ effects can be registered.
   only how they are drawn: property ids and paths, `flat` and `texts` don't change, and the
   timeline shows the parameters as before. A `text` parameter may add `"browse": "file"` or
   `"folder"`, which puts a "…" button after its field that fills it from the system's file or
-  folder dialog (one undo step, as typing it in is), and for files `"filters": [{"name":
-  "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32 extensions; the
-  dialog offers their extensions together). Both are read leniently: anything else means no
+  folder dialog (one undo step, as typing it in is; one file), and for files `"filters":
+  [{"name": "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32
+  extensions; the dialog offers their extensions together). The web build shows no such button
+  (its picker imports files): type the path there. Both are read leniently: anything else means no
   button or no filter, never a refused manifest, and hosts that don't know them ignore them
   (unknown manifest keys are ignored). `effect.plugins.list` reports them (`browse`, `groups`).
   `button`
@@ -367,8 +368,10 @@ effects can be registered.
   Effect Controls in its place; pressing it calls `EffectPlugin::button` (below). `channel`
   (`{"id": "albedo", "name": "Albedo", "type": "channel", "layer": "<layer param id>", "default":
   "diffuse"}`) holds the name of a channel group (OpenEXR layer) of the footage chosen in the
-  named `layer` parameter: a string in `texts` (no `flat` slot), not animatable, shown as a popup
-  of that footage's groups; read with `PluginHost::layer_channel` (below). WebAssembly modules
+  named `layer` parameter (the footage of the layer the effect is applied to while that
+  parameter has no layer chosen; `layer` is still required): a string in `texts` (no `flat`
+  slot), not animatable, shown as a popup of that footage's groups; read with
+  `PluginHost::layer_channel` (below). WebAssembly modules
   can't use `point3`, `layer`, `text`, `hidden`, `button` or `channel` (a manifest with one is
   refused).
 * **`PluginFrame`** also carries `origin` (buffer pixels of layer pixel (0, 0); padding shifts it)

@@ -38,7 +38,11 @@ fn plugins_list(s: &mut Session, _: &Value) -> Result<Value> {
                     Some(json!({"id": q.id, "name": q.name, "browse": b, "filters": filters}))
                 }).collect::<Vec<_>>()),
                 // Parameter groups (shown as twirl-down sections; property ids don't change).
-                "groups": m.as_ref().map(|m| m.params.iter().filter(|q| !q.group.trim().is_empty()).map(|q| json!({"id": q.id, "group": q.group})).collect::<Vec<_>>()),
+                // (as Effect Controls reads them: segments trimmed, empty ones dropped)
+                "groups": m.as_ref().map(|m| m.params.iter().filter_map(|q| {
+                    let path: Vec<&str> = q.group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    (!path.is_empty()).then(|| json!({"id": q.id, "group": path.join("/")}))
+                }).collect::<Vec<_>>()),
                 // Channel parameters: the name of a channel group of the footage of the layer in
                 // their layer parameter.
                 "channels": m.as_ref().map(|m| m.params.iter().filter_map(|q| match &q.kind {

@@ -297,7 +297,7 @@ pub(crate) fn channel_read_files(project: &effectcraft_project::Project) -> Vec<
                     continue;
                 }
                 let params = effectcraft_effects::flatten_params(g, &mut |p| p.value.clone());
-                for (lid, group) in effectcraft_effects::layer_channel::channel_reads(effect, &params) {
+                for (lid, group) in effectcraft_effects::layer_channel::channel_reads(effect, &params, Some(l.id.0)) {
                     let Some(other) = c.layer(LayerId(lid)) else { continue };
                     let LayerSource::Footage { item } = &other.source else { continue };
                     let Some(ItemKind::Footage(f)) = project.item(*item).map(|i| &i.kind) else { continue };
