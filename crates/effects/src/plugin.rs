@@ -454,14 +454,15 @@ pub trait PluginHost {
         None
     }
     /// The channel group chosen in channel parameter `param_id` ([`PluginParamKind::Channel`])
-    /// of the footage the layer in its Layer parameter shows, at **layer time** `layer_time`:
+    /// of the footage the layer in its Layer parameter shows (the effect's own layer when that has
+    /// no layer chosen), at **layer time** `layer_time`:
     /// the source frame that layer's own picture shows then (its start, in point, time stretch,
     /// time remapping and footage interpretation applied; also outside its in and out points),
     /// none of its masks or effects, the group's channels mapped into RGBA by name as
     /// [`crate::AuxChannels::layer_image`] maps them, values as stored (linear, not premultiplied,
     /// not clamped), resampled into this frame's grid as [`PluginHost::layer_input`] places that
-    /// layer (box filtered where the grid is coarser). `None` when no group or layer is chosen,
-    /// the layer is not footage or its footage has no such group.
+    /// layer (box filtered where the grid is coarser). `None` when no group is chosen, the layer
+    /// is not footage or its footage has no such group.
     fn layer_channel(&self, _param_id: &str, _layer_time: f64) -> Option<PluginImage> {
         None
     }

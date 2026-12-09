@@ -64,7 +64,7 @@ nothing is left behind if either side dies. Helpers may map the file instead of 
 
 | Request | Reply | |
 |---|---|---|
-| `{"op":"hello","version":1,"frames":"<path>","features":["button","layer_channel"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
+| `{"op":"hello","version":1,"frames":"<path>","features":["button","layer_channel","layer_channel_self"]}` | `{"op":"hello","version":1,"name":"OpenFX","helper_version":"1.0","loads":["ofx"],"max_processes":4,"features":["param_changed","masks"]}` | First message. The helper opens `frames` read/write. `features` in the request lists the [extensions](#extensions) this EffectCraft understands (absent from older EffectCraft builds: read it as empty). `loads` lists the extensions `load` accepts. `max_processes` (optional, default 1) is how many processes of the helper EffectCraft may run at once, see [Parallel rendering](#parallel-rendering). `features` (optional) in the reply lists the extensions the helper understands. A different `version` means EffectCraft won't use the helper. |
 | `{"op":"describe"}` | `{"op":"effects","effects":[{"manifest":{…},"padding":true,"notify_params":["p114"],"masks":true}],"errors":["…"]}` | `manifest` is a [plug-in API 2 manifest](plugins.md#plug-in-api-2-native-plug-ins) (id, name, category, params; a parameter's `group` shows as a twirl-down section and a text parameter's `browse` / `filters` add a file or folder button, both purely in Effect Controls). `padding: true` means EffectCraft asks `padding` before each render. `notify_params` (optional): see [Parameter changes](#parameter-changes). `masks: true` (optional): see [Masks](#masks). |
 | `{"op":"load","path":"…"}` | `effects` (only the new ones) or `error` | A file or folder the user picked. Replayed after a restart. |
 | `{"op":"padding","effect":"…","instance":7,"time":1.0,"scale":1.0,"layer_size":[w,h],"flat":[…],"texts":[…]}` | `{"op":"padding","pixels":3}` | Transparent pixels to add on each side before the render (at most 4096). With [masks](#masks), also `"masks":[…]`. |
@@ -100,7 +100,7 @@ EffectCraft uses an extension only with helpers that list it, so a helper withou
 with an empty list) is spoken to exactly as described above; the protocol version stays 1.
 Entries EffectCraft doesn't know are ignored, as is anything that isn't an array of strings.
 
-EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button", "layer_channel"]`.
+EffectCraft lists what it understands in its own `hello` the same way: `"features": ["button", "layer_channel", "layer_channel_self"]`.
 Some extensions add manifest parameter types, and a manifest with a type EffectCraft doesn't know
 fails as a whole. A helper should therefore offer such parameters only when EffectCraft lists
 the extension; an older EffectCraft sends no `features`, and then the helper describes its
@@ -112,6 +112,7 @@ effects without them. Helpers that don't read the field are unaffected (they ign
 | `masks` | helper | [Masks](#masks): `masks: true` in `describe` / `load`, `masks` in `render` / `padding`, the `layer_masks` callback. |
 | `button` | EffectCraft | [Buttons](#buttons): the manifest parameter type `button`, the `button` request, its `set_params` / `done` reply. |
 | `layer_channel` | EffectCraft | [Footage channels](#footage-channels): the manifest parameter type `channel` and the `layer_channel` callback. |
+| `layer_channel_self` | EffectCraft | [Footage channels](#footage-channels): a `channel` parameter whose layer parameter has no layer chosen reads the footage of the layer the effect is applied to. |
 
 ### Parameter changes
 
@@ -265,8 +266,14 @@ offers this only when EffectCraft's `hello` lists `layer_channel`; without it, k
   and scale, centred when the layers differ in size, so reduced-resolution previews work), with a
   box filter where the frame is coarser than the channels (a guide pass stays a local average).
   Outside the footage the pixels are 0.
-- **`null`** when no group or no layer is chosen, the layer isn't footage (a solid, a precomp),
-  or its footage has no such group.
+- **No layer chosen.** With `layer_channel_self` (EffectCraft lists it in `hello`), a channel
+  parameter whose `layer` parameter has no layer chosen reads the footage of the layer the effect
+  is applied to, by the same rules (that layer's source frame at `t`, none of its effects or
+  masks, raw values, the frame's grid); the popup then lists that footage's groups, and only that
+  group is decoded. The `layer` key stays required. An EffectCraft without the feature answers
+  `null` there.
+- **`null`** when no group is chosen, the layer read isn't footage (a solid, a precomp, an
+  adjustment layer), or its footage has no such group.
 
 Rust helpers built on `serve` read it with `PluginHost::layer_channel`; `serve` asks only an
 EffectCraft that announced `layer_channel` (otherwise the answer is `None`).

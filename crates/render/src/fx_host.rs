@@ -213,6 +213,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let offset = [origin[0] * scale, origin[1] * scale];
         Some(effectcraft_effects::LayerChannel { aux, group: group.to_string(), offset, scale, size })
     }
+
+    fn own_layer(&self) -> Option<u64> {
+        Some(self.layer.id.0)
+    }
 }
 
 /// Parameter `id` (a flattened id: match ids joined by `/`) of effect `effect_index` in

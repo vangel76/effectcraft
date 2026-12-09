@@ -666,6 +666,11 @@ pub trait EffectHost: Sync {
     fn layer_channel_at(&self, _id: u64, _comp_time: f64, _group: &str) -> Option<LayerChannel> {
         None
     }
+    /// The id of the layer the effect is applied to (a channel parameter whose layer parameter
+    /// has no layer reads that layer's footage, [`crate::layer_channel`]). `None` when unknown.
+    fn own_layer(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Extra context the renderer may supply (all optional; `Default` is "nothing known").

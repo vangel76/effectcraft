@@ -45,17 +45,18 @@ pub fn is_channel_param(effect: &str, param: &str) -> bool {
     DECLARED.read().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|m| m.get(effect)).is_some_and(|pairs| pairs.iter().any(|(c, _)| c == param))
 }
 
-/// What effect `effect` with parameter values `params` reads through its channel parameters
-/// ([`declare_channel_params`]): (chosen layer id, OpenEXR layer name) pairs, once each. A
-/// channel parameter without a name or whose layer parameter has no layer reads nothing.
-pub fn channel_reads(effect: &str, params: &Params) -> Vec<(u64, String)> {
+/// What effect `effect` with parameter values `params`, applied to layer `own`, reads through its
+/// channel parameters ([`declare_channel_params`]): (layer id, OpenEXR layer name) pairs, once
+/// each. A channel parameter whose layer parameter has no layer reads the footage of the
+/// effect's own layer ([`read_layer`]); one without a name reads nothing.
+pub fn channel_reads(effect: &str, params: &Params, own: Option<u64>) -> Vec<(u64, String)> {
     let d = DECLARED.read().unwrap_or_else(PoisonError::into_inner);
     let Some(pairs) = d.as_ref().and_then(|m| m.get(effect)) else { return vec![] };
     let mut out: Vec<(u64, String)> = vec![];
     for (channel, layer) in pairs {
         // (as the render reads it: surrounding spaces are no part of the name)
         let group = params.s(channel).trim();
-        let Some(lid) = params.get(layer).and_then(|v| v.as_layer()) else { continue };
+        let Some(lid) = read_layer(params, layer, own) else { continue };
         if group.is_empty() || out.iter().any(|(l, g)| *l == lid && g == group) {
             continue;
         }
@@ -64,19 +65,26 @@ pub fn channel_reads(effect: &str, params: &Params) -> Vec<(u64, String)> {
     out
 }
 
+/// The layer a channel parameter reads the footage of: the layer chosen in its layer parameter
+/// `layer_param`, else (none chosen) `own`, the layer the effect is applied to.
+pub fn read_layer(params: &Params, layer_param: &str, own: Option<u64>) -> Option<u64> {
+    params.get(layer_param).and_then(|v| v.as_layer()).or(own)
+}
+
 /// OpenEXR layer `group` of the footage the layer chosen in layer parameter `layer_param`
+/// (the effect's own layer when none is chosen, [`read_layer`])
 /// shows at **layer time** `layer_time` (seconds, of the effect's own layer), resampled into
 /// `grid`'s pixels (its size, offset and scale; its pixels are not read) as a layer parameter's
 /// layer is ([`crate::util::fit_layer`], centred): the source frame that layer's own picture
 /// shows then, with none of its masks and effects, its channels mapped into RGBA as
 /// [`crate::AuxChannels::layer_image`] says, values as stored. Box filtered where the grid is
 /// coarser than the channels, so a reduced preview reads local averages. The comp time is found
-/// as a plug-in's layer input finds it. `None` when no layer is chosen, it is not footage, its
-/// footage has no such layer, or there is no frame. Only the grid's pixels are made: the planes
+/// as a plug-in's layer input finds it. `None` when that layer (chosen or the effect's own) is
+/// not footage, its footage has no such layer, or there is no frame. Only the grid's pixels are made: the planes
 /// are sampled where they land, not first turned into a picture of their own size.
 pub fn layer_channel_image(ctx: &EffectCtx, grid: &Buf, layer_param: &str, group: &str, layer_time: f64) -> Option<Image> {
-    let lid = ctx.params.get(layer_param)?.as_layer()?;
     let host = ctx.env.host?;
+    let lid = read_layer(ctx.params, layer_param, host.own_layer())?;
     let other = host.layer_channel_at(lid, ctx.env.comp_time + (layer_time - ctx.time), group)?;
     fit_channel_area(ctx, grid, &other)
 }

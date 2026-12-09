@@ -368,8 +368,10 @@ effects can be registered.
   Effect Controls in its place; pressing it calls `EffectPlugin::button` (below). `channel`
   (`{"id": "albedo", "name": "Albedo", "type": "channel", "layer": "<layer param id>", "default":
   "diffuse"}`) holds the name of a channel group (OpenEXR layer) of the footage chosen in the
-  named `layer` parameter: a string in `texts` (no `flat` slot), not animatable, shown as a popup
-  of that footage's groups; read with `PluginHost::layer_channel` (below). WebAssembly modules
+  named `layer` parameter (the footage of the layer the effect is applied to while that
+  parameter has no layer chosen; `layer` is still required): a string in `texts` (no `flat`
+  slot), not animatable, shown as a popup of that footage's groups; read with
+  `PluginHost::layer_channel` (below). WebAssembly modules
   can't use `point3`, `layer`, `text`, `hidden`, `button` or `channel` (a manifest with one is
   refused).
 * **`PluginFrame`** also carries `origin` (buffer pixels of layer pixel (0, 0); padding shifts it)

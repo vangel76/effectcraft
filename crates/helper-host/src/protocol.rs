@@ -259,8 +259,12 @@ pub const FEATURE_BUTTON: &str = "button";
 /// answers [`Reply::LayerChannel`].
 pub const FEATURE_LAYER_CHANNEL: &str = "layer_channel";
 
+/// The `hello` feature of an EffectCraft whose `channel` parameters read the footage of the
+/// effect's own layer when their layer parameter has no layer chosen.
+pub const FEATURE_LAYER_CHANNEL_SELF: &str = "layer_channel_self";
+
 /// What this EffectCraft announces in its [`Request::Hello`] (`features`).
-pub const HOST_FEATURES: [&str; 2] = [FEATURE_BUTTON, FEATURE_LAYER_CHANNEL];
+pub const HOST_FEATURES: [&str; 3] = [FEATURE_BUTTON, FEATURE_LAYER_CHANNEL, FEATURE_LAYER_CHANNEL_SELF];
 
 /// The feature names in a helper's `hello` (`features`): the strings of an array, at most 64,
 /// each at most 64 bytes; anything else is ignored.

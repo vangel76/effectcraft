@@ -515,9 +515,10 @@ fn plugin_channel_layer(group: &PropGroup, prop: &Property) -> Option<String> {
 /// shows as missing and stays as it is until another is picked; a pick is a `prop.set` (one
 /// undo step).
 fn value_plugin_channel(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, cur: &str, layer_param: &str, actions: &mut Actions) {
-    let PropCx { t, uid, cy, vx, r, p, group, prop, .. } = *cx;
+    let PropCx { t, uid, cy, vx, r, p, layer, group, prop, .. } = *cx;
     let cur = cur.trim();
-    let chosen = group.get(layer_param).and_then(|q| q.value.as_layer());
+    // The layer chosen in its layer parameter, else the effect's own layer.
+    let chosen = group.get(layer_param).and_then(|q| q.value.as_layer()).or(Some(layer.id.0));
     let groups = chosen.map(|l| app.session.layer_channel_groups(effectcraft_engine::project::LayerId(l))).unwrap_or_default();
     let none = crate::i18n::tr("None").to_string();
     let label = if cur.is_empty() {
