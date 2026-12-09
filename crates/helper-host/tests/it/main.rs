@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use effectcraft_effects::plugin::{
-    EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParam, PluginParamKind, PluginParams, plugin,
+    ButtonAnswer, ButtonPress, EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParam, PluginParamKind, PluginParams,
+    plugin,
 };
-use effectcraft_helper_host::protocol::{HELPER_ARG, Reply, reply_line};
+use effectcraft_helper_host::protocol::{HELPER_ARG, PROTOCOL_VERSION, RemoteEffect, Reply, Request, reply_line};
 use effectcraft_helper_host::serve::{Provider, serve};
 
 fn manifest(id: &str, params: Vec<PluginParam>) -> PluginManifest {
@@ -68,6 +69,29 @@ enum Kind {
     /// Mask checks: writes what it got into the frame (see [`mask_pixels`]); its padding is the
     /// number of masks it got.
     Masks,
+    /// Button checks: answers its buttons (see [`button_answer`]).
+    Buttons,
+    /// Channel checks: fills the frame with the middle pixel of `layer_channel("ch")` at the
+    /// render time, -1 when there is none.
+    Channel,
+}
+
+/// What [`Kind::Buttons`] answers a press of: `load`, its label set to what it was told (flat
+/// values and texts) with a message; `noop`, nothing to set; `slow`, nothing after 3 s; anything
+/// else, an error.
+fn button_answer(press: &ButtonPress) -> Result<ButtonAnswer, String> {
+    match press.param.as_str() {
+        "load" => Ok(ButtonAnswer::SetParams {
+            values: serde_json::json!({"label": format!("{:?}|{}|{}", press.flat, press.texts.join(","), press.time)}),
+            message: Some("loaded".into()),
+        }),
+        "noop" => Ok(ButtonAnswer::Done),
+        "slow" => {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(ButtonAnswer::Done)
+        }
+        _ => Err("the file has no header".into()),
+    }
 }
 
 /// What [`Kind::Masks`] writes: pixel 0 = the layer's masks (count, first vertex x, y, all
@@ -182,7 +206,11 @@ impl EffectPlugin for Fake {
                 let _ = host.input_at(0.0);
                 IN_ASK.store(false, Ordering::SeqCst);
             }
-            Kind::Preset => {}
+            Kind::Preset | Kind::Buttons => {}
+            Kind::Channel => {
+                let px = host.layer_channel("ch", host.time()).and_then(|i| i.pixels.get(i.pixels.len() / 2).copied()).unwrap_or([-1.0; 4]);
+                frame.pixels.iter_mut().for_each(|p| *p = px);
+            }
             Kind::Masks => {
                 for (px, v) in frame.pixels.iter_mut().zip(mask_pixels(host)) {
                     *px = v;
@@ -215,6 +243,9 @@ impl EffectPlugin for Fake {
     }
     fn param_changed(&self, change: &ParamChange) -> Result<Vec<(String, serde_json::Value)>, String> {
         if self.kind == Kind::Preset { preset_answer(change) } else { Ok(vec![]) }
+    }
+    fn button(&self, press: &ButtonPress) -> Result<ButtonAnswer, String> {
+        if self.kind == Kind::Buttons { button_answer(press) } else { Err("no buttons".into()) }
     }
 }
 
@@ -436,6 +467,222 @@ impl Provider for MasksProvider {
     }
 }
 
+fn button(id: &str) -> PluginParam {
+    PluginParam { id: id.into(), name: id.into(), group: String::new(), kind: PluginParamKind::Button }
+}
+
+/// The fake helper of the button checks (`EC_FAKE_MODE` `button`): `org.test.button.load` has
+/// amount, buttons `load`, `noop` and `fail` (only when EffectCraft announced `button` in its
+/// `hello`), slider `gain` and text `label`; `org.test.button.channel` (only when it announced
+/// `layer_channel`) reads channel parameter `ch` while it renders ([`Kind::Channel`]).
+#[derive(Default)]
+struct ButtonProvider {
+    host: Vec<String>,
+}
+
+impl Provider for ButtonProvider {
+    fn name(&self) -> String {
+        "Buttons".into()
+    }
+    fn hello(&mut self, host_features: &[String]) {
+        self.host = host_features.to_vec();
+    }
+    fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
+        let mut params = vec![amount()];
+        if self.host.iter().any(|f| f == effectcraft_helper_host::protocol::FEATURE_BUTTON) {
+            params.extend([button("load"), button("noop"), button("fail"), button("slow")]);
+        }
+        params.push(PluginParam {
+            id: "gain".into(),
+            name: "Gain".into(),
+            group: String::new(),
+            kind: PluginParamKind::Slider { default: 2.0, min: 0.0, max: 4.0, slider_min: None, slider_max: None, decimals: 2, integer: false },
+        });
+        params.push(PluginParam { id: "label".into(), name: "Label".into(), group: String::new(), kind: PluginParamKind::Text { default: "x".into() } });
+        let mut v: Vec<Arc<dyn EffectPlugin>> = vec![Arc::new(Fake::new(manifest("org.test.button.load", params), Kind::Buttons))];
+        if self.host.iter().any(|f| f == effectcraft_helper_host::protocol::FEATURE_LAYER_CHANNEL) {
+            let src = PluginParam { id: "src".into(), name: "Passes".into(), group: String::new(), kind: PluginParamKind::Layer };
+            let ch = PluginParam {
+                id: "ch".into(),
+                name: "Albedo".into(),
+                group: String::new(),
+                kind: PluginParamKind::Channel { layer: "src".into(), default: "albedo".into() },
+            };
+            v.push(Arc::new(Fake::new(manifest("org.test.button.channel", vec![src, ch]), Kind::Channel)));
+        }
+        (v, vec![])
+    }
+}
+
+/// A helper written against the protocol by hand (`EC_FAKE_MODE` `rawbutton`), without
+/// [`serve`]: effect `org.test.rawbutton.ask` asks for its input (a render callback) while
+/// answering a button press, reads the answer, then sets `amount`.
+fn serve_raw_button() -> Result<(), String> {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let mut out = std::io::stdout();
+    let mut send = |r: &Reply| -> Result<(), String> { out.write_all(reply_line(r)?.as_bytes()).and_then(|_| out.flush()).map_err(|e| e.to_string()) };
+    let mut next = || -> Result<Option<Request>, String> {
+        let mut line = String::new();
+        if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Ok(None);
+        }
+        serde_json::from_str(line.trim()).map(Some).map_err(|e| e.to_string())
+    };
+    while let Some(req) = next()? {
+        match req {
+            Request::Hello { .. } => send(&Reply::Hello {
+                version: PROTOCOL_VERSION,
+                name: "Raw".into(),
+                helper_version: String::new(),
+                loads: vec![],
+                max_processes: None,
+                features: None,
+            })?,
+            Request::Describe => {
+                let m = manifest("org.test.rawbutton.ask", vec![amount(), button("load")]);
+                send(&Reply::Effects { effects: vec![RemoteEffect::new(m, false)], errors: vec![] })?
+            }
+            Request::Button { .. } => {
+                send(&Reply::InputAt { time: 0.0 })?;
+                let answer = next()?;
+                if !matches!(answer, Some(Request::Image { image: None })) {
+                    return Err(format!("expected no image, got {answer:?}"));
+                }
+                send(&Reply::SetParams { values: Some(serde_json::json!({"amount": 0.5})), ui: None, message: None })?
+            }
+            Request::Render(_) => send(&Reply::Done)?,
+            Request::Ping => send(&Reply::Pong)?,
+            Request::Shutdown => return Ok(()),
+            Request::Destroy { .. } => {}
+            _ => send(&Reply::Error { message: "not expected".into() })?,
+        }
+    }
+    Ok(())
+}
+
+/// A press of button `param` at 1.5 s with amount 0.5, gain 2 and label `x`.
+fn press(param: &str) -> ButtonPress {
+    ButtonPress { param: param.into(), instance_key: 7, time: 1.5, layer_size: [300.0, 200.0], flat: vec![0.5, 2.0], texts: vec!["x".into()], frame_rate: 25.0 }
+}
+
+/// A render's host whose channel parameter `ch` holds a 2x2 image of `(v, 2v, 0, 1)` (or none).
+struct ChannelHost(Option<f32>);
+
+impl PluginHost for ChannelHost {
+    fn input_at(&self, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+    fn frame_rate(&self) -> f64 {
+        25.0
+    }
+    fn time(&self) -> f64 {
+        1.0
+    }
+    fn layer_channel(&self, param: &str, t: f64) -> Option<PluginImage> {
+        let v = self.0.filter(|_| param == "ch" && t == 1.0)?;
+        Some(PluginImage { width: 2, height: 2, pixels: vec![[v, 2.0 * v, 0.0, 1.0]; 4], origin: [0.0; 2], scale: 1.0 })
+    }
+}
+
+/// Render `org.test.button.channel` on a 2x2 frame: its first pixel.
+fn render_channel(host: &dyn PluginHost) -> Result<[f32; 4], String> {
+    let p = plugin("org.test.button.channel").ok_or("the channel effect is not registered")?;
+    let m = p.manifest().clone();
+    let mut px = vec![[0.5; 4]; 4];
+    let mut f = PluginFrame { width: 2, height: 2, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [2.0; 2] };
+    p.render_v2(&mut f, &PluginParams { manifest: &m, flat: &[-1.0], texts: &["albedo".into()] }, 1.0, host)?;
+    Ok(px[0])
+}
+
+/// Button presses, run in a child of the test with `EC_FAKE_MODE` `button` (a helper built on
+/// [`serve`]) or `rawbutton` (one that asks for render data while answering).
+fn run_button_checks(exe: &Path, mode: &str) -> bool {
+    let mut all = true;
+    let Ok(dir) = pool_dir() else { return check("EC_FAKE_DIR", false, "not set") };
+    effectcraft_helper_host::blocklist::set_state_dir(dir.join("state"));
+    effectcraft_helper_host::client::set_button_timeout(Duration::from_millis(1500));
+    let r = effectcraft_helper_host::scan_paths(std::slice::from_ref(&exe.to_path_buf()), false);
+    let want = if mode == "rawbutton" { 1 } else { 2 };
+    all &= check(&format!("{mode}: scan registers the helper's effects"), r["loaded"].as_array().map_or(0, Vec::len) == want, &r);
+    if mode == "rawbutton" {
+        let Some(fx) = plugin("org.test.rawbutton.ask") else { return check("the raw effect is registered", false, &r) };
+        let t0 = Instant::now();
+        let r = fx.button(&press("load"));
+        all &= check(
+            "a render callback during a button press fails the press",
+            r.as_ref().is_err_and(|e| e.contains("render data")) && t0.elapsed() < Duration::from_secs(5),
+            (&r, t0.elapsed()),
+        );
+        // The callback was answered, so the conversation is still in step: the same process
+        // renders next, and the effect is not charged.
+        let restarts = helper_entry()["restarts"].clone();
+        let r = render_pool("org.test.rawbutton.ask", 1.0);
+        all &= check(
+            "the helper stays in step after it",
+            r.is_ok() && helper_entry()["restarts"] == restarts && !effectcraft_helper_host::blocklist::is_blocked("org.test.rawbutton.ask"),
+            (&r, helper_entry()),
+        );
+        effectcraft_helper_host::stop_all();
+        return all;
+    }
+    let Some(fx) = plugin("org.test.button.load") else { return check("the button effect is registered", false, &r) };
+    let buttons: Vec<String> = fx.manifest().params.iter().filter(|p| p.kind.is_button()).map(|p| p.id.clone()).collect();
+    all &= check("the helper saw `button` in EffectCraft's hello", buttons == ["load", "noop", "fail", "slow"], &buttons);
+    // The press carries the values a render would: the helper answers with what it was told.
+    let r = fx.button(&press("load"));
+    let want = ButtonAnswer::SetParams { values: serde_json::json!({"label": "[0.5, 2.0]|x|1.5"}), message: Some("loaded".into()) };
+    all &= check("a press round trip", r.as_ref() == Ok(&want), &r);
+    all &= check("a press that sets nothing", fx.button(&press("noop")) == Ok(ButtonAnswer::Done), "");
+    let r = fx.button(&press("fail"));
+    all &= check(
+        "the helper's error comes back, uncharged",
+        r.as_ref().is_err_and(|e| e.contains("no header")) && !effectcraft_helper_host::blocklist::is_blocked("org.test.button.load"),
+        &r,
+    );
+    // A render that asks `layer_channel`: the host's image, or nothing, and the render finishes.
+    let r = render_channel(&ChannelHost(Some(0.25)));
+    all &= check("layer_channel answers with the host's image", r == Ok([0.25, 0.5, 0.0, 1.0]), &r);
+    let r = render_channel(&ChannelHost(None));
+    all &= check("layer_channel answers null when there is none", r == Ok([-1.0; 4]), &r);
+    // A press that misses the button timeout fails and stops the helper, but is not charged:
+    // the effect isn't turned off however often it happens.
+    for _ in 0..effectcraft_helper_host::blocklist::CRASH_LIMIT {
+        let _ = render_pool("org.test.button.load", 1.0);
+        let t0 = Instant::now();
+        let r = fx.button(&press("slow"));
+        all &= check(
+            "a slow press times out",
+            r.as_ref().is_err_and(|e| e.contains("did not answer")) && t0.elapsed() < Duration::from_secs(3),
+            (&r, t0.elapsed()),
+        );
+    }
+    all &= check("slow presses are not charged", !effectcraft_helper_host::blocklist::is_blocked("org.test.button.load"), "");
+    // A press while the helper is stopped is refused at once and starts it in the background;
+    // the next press finds it running.
+    effectcraft_helper_host::stop_all();
+    let t0 = Instant::now();
+    let r = fx.button(&press("load"));
+    all &= check("a press on a stopped helper is refused", r.as_ref().is_err_and(|e| e.contains("starting")) && t0.elapsed() < Duration::from_secs(1), &r);
+    // (pressed again until it has started, as the user would)
+    let up = Instant::now();
+    let mut r = fx.button(&press("load"));
+    while r.is_err() && up.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(100));
+        r = fx.button(&press("load"));
+    }
+    all &= check("and started it in the background", r.as_ref() == Ok(&want), &r);
+    effectcraft_helper_host::stop_all();
+    all
+}
+
 struct FakeProvider;
 
 impl Provider for FakeProvider {
@@ -630,6 +877,8 @@ fn run_checks() -> bool {
     all &= pool_group("old");
     all &= pool_group("masks");
     all &= pool_group("nomasks");
+    all &= pool_group("button");
+    all &= pool_group("rawbutton");
     let _ = std::fs::remove_dir_all(&state);
     all
 }
@@ -903,6 +1152,9 @@ fn run_notify_checks(exe: &Path, mode: &str) -> bool {
         all &= check("old helper: no notify_params", fx.notify_params().is_empty(), fx.notify_params());
         all &= check("old helper: param_changed is never sent", r == Ok(vec![]) && changed() == 0, (&r, changed()));
         all &= check("old helper: features are empty", helper_entry()["features"] == serde_json::json!([]), helper_entry());
+        // EffectCraft's own features in its `hello` change nothing for it: it still renders.
+        let r = render_pool("org.test.old.ask", 1.0);
+        all &= check("old helper: renders", r.is_ok(), &r);
         effectcraft_helper_host::stop_all();
         return all;
     }
@@ -1158,6 +1410,8 @@ fn main() {
             Ok("old") => serve(&mut NotifyProvider { tag: "old" }),
             Ok("masks") => serve(&mut MasksProvider { tag: "masks" }),
             Ok("nomasks") => serve(&mut MasksProvider { tag: "nomasks" }),
+            Ok("button") => serve(&mut ButtonProvider::default()),
+            Ok("rawbutton") => serve_raw_button(),
             _ => serve(&mut FakeProvider),
         };
         if let Err(e) = r {
@@ -1171,6 +1425,7 @@ fn main() {
         let ok = match mode.as_str() {
             "notify" | "old" => run_notify_checks(&exe, &mode),
             "masks" | "nomasks" => run_mask_checks(&exe, &mode),
+            "button" | "rawbutton" => run_button_checks(&exe, &mode),
             _ => run_pool_checks(&exe, &mode),
         };
         if !ok {

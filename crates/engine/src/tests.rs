@@ -51,6 +51,7 @@ mod motion_blur_depth;
 mod paint;
 mod panels;
 mod param_notify;
+mod plugin_button;
 mod project_items;
 mod project_release;
 mod proxy;

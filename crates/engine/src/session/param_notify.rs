@@ -33,6 +33,8 @@ pub struct NotifyBudget {
     depth: u32,
     deadline: Option<Instant>,
     stalled: bool,
+    /// Edits made now are a plug-in's own answer (a button's): nothing is reported back to it.
+    muted: bool,
 }
 
 impl Session {
@@ -71,7 +73,7 @@ impl Session {
     /// Ask the plug-ins about the parameters that edit `before` → `p` changed, and write their
     /// answers into `p` (see the module docs).
     pub(super) fn notify_param_changes(&mut self, before: &Project, p: &mut Project) {
-        if !plugin::any_notify_params() {
+        if self.param_notify.muted || !plugin::any_notify_params() {
             return;
         }
         let changes = changes(before, p, &|cid| self.time_of(cid));
@@ -204,36 +206,43 @@ fn notify(p: &mut Project, c: &Change, budget: Duration) -> Result<(), String> {
 }
 
 /// Set `pr` to the plug-in's value `v` at layer time `t` (a keyframe when it is animated), when
-/// the value fits the property: the property's kind, finite numbers, a popup index in range, a
-/// layer of the comp; slider values are clamped as `prop.set` clamps them. Anything else is
-/// ignored.
+/// it fits ([`fitting_value`]). Anything else is ignored.
 fn set_checked(pr: &mut Property, t: Tick, v: &serde_json::Value, layers: &[u64]) {
+    if let Some(nv) = fitting_value(pr, t, v, layers) {
+        pr.set_value_at(t, nv);
+    }
+}
+
+/// The plug-in's value `v` for `pr` at layer time `t`, when it fits the property: the property's
+/// kind, finite numbers, a popup index in range, a layer of the comp (`layers`); slider values are
+/// clamped as `prop.set` clamps them. `None` when it doesn't fit.
+pub(crate) fn fitting_value(pr: &Property, t: Tick, v: &serde_json::Value, layers: &[u64]) -> Option<Value> {
     let cur = pr.value_at(t);
     if matches!(cur, Value::Path(_) | Value::Text(_) | Value::Gradient(_)) {
-        return;
+        return None;
     }
     match (&cur, &pr.ui) {
         (Value::Enum(_), ParamUi::Popup { options }) => {
             let ok = v.as_f64().is_some_and(|i| i.is_finite() && i >= 0.0 && i.fract() == 0.0 && i < options.len() as f64);
             if !ok {
-                return;
+                return None;
             }
         }
-        (Value::Layer(_), _) if !(v.is_null() || v.as_u64().is_some_and(|id| layers.contains(&id))) => return,
-        (Value::Str(_), _) if !v.is_string() => return,
+        (Value::Layer(_), _) if !(v.is_null() || v.as_u64().is_some_and(|id| layers.contains(&id))) => return None,
+        (Value::Str(_), _) if !v.is_string() => return None,
         _ => {}
     }
     // Arrays of the property's size only (a colour may leave out alpha); one number sets a
     // single-component value.
     let dims = cur.dims();
     match v.as_array() {
-        Some(a) if a.len() != dims && !(matches!(cur, Value::Color(_)) && a.len() == 3) => return,
-        None if dims > 1 => return,
+        Some(a) if a.len() != dims && !(matches!(cur, Value::Color(_)) && a.len() == 3) => return None,
+        None if dims > 1 => return None,
         _ => {}
     }
-    let Some(mut nv) = cur.coerce_json(v) else { return };
+    let mut nv = cur.coerce_json(v)?;
     if nv.components().iter().any(|x| !x.is_finite()) || std::mem::discriminant(&nv) != std::mem::discriminant(&cur) {
-        return;
+        return None;
     }
     // (a project can hold a slider whose range is upside down: then there is nothing to clamp to)
     if let (ParamUi::Slider { min, max, .. }, Value::Scalar(x)) = (&pr.ui, &nv)
@@ -241,7 +250,19 @@ fn set_checked(pr: &mut Property, t: Tick, v: &serde_json::Value, layers: &[u64]
     {
         nv = Value::Scalar(x.clamp(*min, *max));
     }
-    pr.set_value_at(t, nv);
+    Some(nv)
+}
+
+impl Session {
+    /// [`Session::edit`] whose changes are not reported to plug-ins
+    /// ([`Session::notify_param_changes`]): a plug-in's own answer (a button's) must not start
+    /// another round.
+    pub(crate) fn edit_unreported<T>(&mut self, label: &str, f: impl FnOnce(&mut Project, &mut crate::EditorState) -> crate::Result<T>) -> crate::Result<T> {
+        let was = std::mem::replace(&mut self.param_notify.muted, true);
+        let r = self.edit(label, None, f);
+        self.param_notify.muted = was;
+        r
+    }
 }
 
 #[cfg(test)]

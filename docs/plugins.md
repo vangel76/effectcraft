@@ -350,8 +350,16 @@ effects can be registered.
   opaque plug-in data). `text` / `hidden` take no slot in `flat`; their strings are in
   `PluginParams::texts`, one per such parameter in declaration order, read with
   `PluginParams::text(id)`. `slider` gains `"integer": true` (shown with 0 decimals) and every
-  parameter an optional `"group"` path (`"Advanced/Edges"`; informational). WebAssembly modules
-  can't use `point3`, `layer`, `text` or `hidden`.
+  parameter an optional `"group"` path (`"Advanced/Edges"`; informational). `button`
+  (`{"id": "load", "name": "Load Values", "type": "button"}`) is a push button: it has no value,
+  takes no slot in `flat` or `texts`, is no property of the effect (not animatable) and shows in
+  Effect Controls in its place; pressing it calls `EffectPlugin::button` (below). `channel`
+  (`{"id": "albedo", "name": "Albedo", "type": "channel", "layer": "<layer param id>", "default":
+  "diffuse"}`) holds the name of a channel group (OpenEXR layer) of the footage chosen in the
+  named `layer` parameter: a string in `texts` (no `flat` slot), not animatable, shown as a popup
+  of that footage's groups; read with `PluginHost::layer_channel` (below). WebAssembly modules
+  can't use `point3`, `layer`, `text`, `hidden`, `button` or `channel` (a manifest with one is
+  refused).
 * **`PluginFrame`** also carries `origin` (buffer pixels of layer pixel (0, 0); padding shifts it)
   and `layer_size` (layer pixels).
 * **`EffectPlugin::padding(params, time, scale, layer_size, instance_key) -> u32`** asks for that
@@ -380,6 +388,22 @@ effects can be registered.
   (`plugin::param_change_timeout`, 2 s by default, for all the answers of one command). Text and
   hidden values take at most 16 MB per answer (`plugin::MAX_ANSWER_TEXT`). This is how [external effect helpers](external-helpers.md#parameter-changes)
   receive `param_changed`; WebAssembly modules can't use it.
+* **`EffectPlugin::button(press)`** (default: an error) answers a press of a `button`
+  parameter (Effect Controls, or `effect.pluginButton {layer, effect, param}`). `ButtonPress {
+  param, instance_key, time, layer_size, flat, texts, frame_rate }` carries the values a render
+  at the current layer time gets (points in layer pixels). It returns `ButtonAnswer::SetParams {
+  values, message }` (a JSON object of id → value in the units of `param_changed`) or
+  `ButtonAnswer::Done`. EffectCraft checks the whole answer (`plugin::strict_values`): one unknown
+  id, button id or value that doesn't fit and nothing is set; otherwise everything is set at the
+  current time as one undo step (keyframes on animated parameters), without reporting it back
+  through `param_changed`. `message` and errors are shown to the user. This is how
+  [external effect helpers](external-helpers.md#buttons) receive `button`.
+* **`PluginHost::layer_channel(param_id, layer_time)`** (default `None`) gives a channel
+  parameter's group of the source frame its layer shows at that layer time (that layer's
+  timing and footage interpretation applied, none of its effects or masks), channels mapped into
+  RGBA by name as EXtractoR shows them (R/X/U → red, G/Y/V → green, B/Z → blue, A → alpha; one
+  channel into red, green and blue; unnamed channels by count; alpha 1 without one), raw values, resampled into the frame's grid like `layer_input` (box filtered when
+  coarser). See [Footage channels](external-helpers.md#footage-channels).
 * **`PluginHost::masks()`** (default none) gives the layer's enabled masks at the render time as
   `MaskPath { name, closed, mode, inverted, opacity, feather, expansion, vertices, in_tangents,
   out_tangents }`, in buffer pixels of the frame (mapped like point parameters; tangents, feather

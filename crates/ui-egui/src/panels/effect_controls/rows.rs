@@ -224,6 +224,7 @@ fn prop_row(
     // With several layers selected the edit applies to the same effect property of each (#491).
     let scrub = ui.ctx().dragged_id().is_some() && ui.input(|i| i.pointer.is_decidedly_dragging());
     let cx = PropCx { p, layer, group, prop, r, vx, cy, swr, t, uid, scrub };
+    let channel_layer = if matches!(value, Value::Str(_)) { plugin_channel_layer(group, prop) } else { None };
     match &value {
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Mask) => value_mask(app, ui, &cx, &value, actions),
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Angle) => value_angle(app, ui, &cx, &value, actions),
@@ -237,6 +238,9 @@ fn prop_row(
         Value::Layer(_) => value_layer_ref(app, ui, &cx, &value, actions),
         // EXtractoR's red / green / blue / alpha: a popup of the footage's OpenEXR channels (#295).
         Value::Str(_) if crate::panels::fx_editors::is_extractor_channel(group, prop) => value_extractor(app, ui, &cx, &value, actions),
+        // A plug-in's channel parameter: a popup of the channel groups of the footage chosen in
+        // its layer parameter.
+        Value::Str(s) if channel_layer.is_some() => value_plugin_channel(app, ui, &cx, s, channel_layer.as_deref().unwrap_or_default(), actions),
         // A file parameter (Apply Color LUT's LUT, an OCIO config): its file name and Choose…,
         // as in After Effects.
         Value::Str(_) if matches!(prop.ui, ParamUi::File { .. }) => value_file(app, ui, &cx, &value, actions),
@@ -495,6 +499,57 @@ fn value_extractor(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, val
     crate::panels::fx_editors::channel_popup(app, ui, layer, prop, s, dr, actions);
 }
 
+/// The layer parameter a plug-in effect's channel parameter (manifest type `channel`) reads the
+/// footage of; `None` for every other parameter.
+fn plugin_channel_layer(group: &PropGroup, prop: &Property) -> Option<String> {
+    let GroupKind::Effect { effect } = &group.kind else { return None };
+    let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
+    pl.manifest().params.iter().find(|q| q.id == prop.match_id).and_then(|q| match &q.kind {
+        effectcraft_engine::effects::plugin::PluginParamKind::Channel { layer, .. } => Some(layer.clone()),
+        _ => None,
+    })
+}
+
+/// A plug-in's channel parameter: a popup of the channel groups (OpenEXR layers) of the footage
+/// of the layer chosen in `layer_param`, then None. A stored name that footage doesn't have
+/// shows as missing and stays as it is until another is picked; a pick is a `prop.set` (one
+/// undo step).
+fn value_plugin_channel(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, cur: &str, layer_param: &str, actions: &mut Actions) {
+    let PropCx { t, uid, cy, vx, r, p, group, prop, .. } = *cx;
+    let cur = cur.trim();
+    let chosen = group.get(layer_param).and_then(|q| q.value.as_layer());
+    let groups = chosen.map(|l| app.session.layer_channel_groups(effectcraft_engine::project::LayerId(l))).unwrap_or_default();
+    let none = crate::i18n::tr("None").to_string();
+    let label = if cur.is_empty() {
+        none.clone()
+    } else if groups.iter().any(|g| g == cur) {
+        cur.to_string()
+    } else {
+        crate::i18n::tr_args("{} (missing)", &[&cur])
+    };
+    let mut opts = groups.clone();
+    opts.push(none);
+    let widest = opts.iter().chain(std::iter::once(&label)).map(|o| p.layout_no_wrap(o.clone(), Tokens::ui(11.5), t.text).size().x).fold(0.0, f32::max);
+    let dr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((widest + 30.0).clamp(80.0, (r.max.x - vx - 56.0).max(80.0)), 18.0));
+    let pop = egui::Id::unique(("ec-chgpop", uid));
+    let resp = widgets::dropdown(ui, dr, &label, &t, egui::Id::unique(("ec-chg", uid)));
+    // The parameter's name first, then what it shows.
+    let name = format!("{}: {label}", prop.name);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), &name));
+    crate::a11y::role_name(&resp, egui::accesskit::Role::ComboBox, &name);
+    if resp.clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    app.auto.add(&format!("effectControls.prop.{uid}.value"), dr, &prop.name);
+    let sel = if cur.is_empty() { Some(opts.len() - 1) } else { groups.iter().position(|g| g == cur) };
+    if let Some(i) = widgets::popup_menu(ui, pop, dr.left_bottom(), &opts, sel) {
+        let v = groups.get(i).cloned().unwrap_or_default();
+        if v != cur {
+            cx.set_step(actions, json!(v));
+        }
+    }
+}
+
 fn value_file(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {
     let Value::Str(s) = value else {
         return;
@@ -744,7 +799,17 @@ pub(super) fn group_rows(
     actions: &mut Actions,
 ) {
     let t = app.tokens;
+    // A plug-in effect's buttons are no properties: they come from its manifest, each drawn
+    // before the parameter that follows it there.
+    let mut buttons = if depth == 0 && fx.path.is_empty() { plugin_buttons(fx.effect, fx.root.uid) } else { vec![] };
     for c in &g.children {
+        if let Node::Prop(pr) = c {
+            let before: Vec<PluginButton> = buttons.iter().filter(|b| b.next.as_deref() == Some(pr.match_id.as_str())).cloned().collect();
+            buttons.retain(|b| b.next.as_deref() != Some(pr.match_id.as_str()));
+            for b in &before {
+                button_row(app, ui, layer.id.0, b, rect, y, actions);
+            }
+        }
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
             Node::Prop(pr) => {
@@ -808,5 +873,54 @@ pub(super) fn group_rows(
                 }
             }
         }
+    }
+    // The buttons after the last parameter (or before one this instance doesn't have).
+    for b in &buttons {
+        button_row(app, ui, layer.id.0, b, rect, y, actions);
+    }
+}
+
+/// A button parameter of a plug-in effect (an effect helper's `button`).
+#[derive(Clone)]
+struct PluginButton {
+    /// The effect instance (its group's uid).
+    effect: u64,
+    id: String,
+    name: String,
+    /// The parameter after it in the manifest (`None`: it comes last).
+    next: Option<String>,
+}
+
+/// The buttons of plug-in effect `effect` (instance `uid`), in manifest order.
+fn plugin_buttons(effect: &str, uid: u64) -> Vec<PluginButton> {
+    let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect) else { return vec![] };
+    let params = &pl.manifest().params;
+    let mut out = vec![];
+    for (i, b) in params.iter().enumerate().filter(|(_, q)| q.kind.is_button()) {
+        let next = params.iter().skip(i + 1).find(|q| !q.kind.is_button()).map(|q| q.id.clone());
+        out.push(PluginButton { effect: uid, id: b.id.clone(), name: b.name.clone(), next });
+    }
+    out
+}
+
+/// One plug-in button's row below `*y` (which it advances): pressing it (click, or Enter / Space
+/// with the keyboard focus on it) runs `effect.pluginButton`, which shows the plug-in's message
+/// or error.
+fn button_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, layer: u64, b: &PluginButton, rect: Rect, y: &mut f32, actions: &mut Actions) {
+    let effect = b.effect;
+    let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
+    *y += ROW;
+    if r.max.y < rect.min.y || r.min.y > rect.max.y {
+        return;
+    }
+    let t = app.tokens;
+    let width = ui.painter().layout_no_wrap(b.name.clone(), Tokens::medium(12.0), t.text).size().x + 24.0;
+    let br = Rect::from_min_size(pos2(r.min.x + PARAM_NAME_X, r.center().y - 9.0), vec2(width.clamp(60.0, (r.width() - PARAM_NAME_X - 8.0).max(60.0)), 18.0));
+    // (the label is the plug-in's own text: it is shown as the plug-in gives it)
+    let resp = widgets::text_button(ui, br, &b.name, false, &t, egui::Id::unique(("ec-plugin-button", effect, b.id.as_str())));
+    app.auto.add_response(&format!("effectControls.effect.{effect}.button.{}", b.id), &resp, &b.name);
+    if resp.clicked() {
+        actions.push(("prop.select".into(), json!({"layer": layer, "prop": effect})));
+        actions.push(("effect.pluginButton".into(), json!({"layer": layer, "effect": effect, "param": b.id})));
     }
 }
