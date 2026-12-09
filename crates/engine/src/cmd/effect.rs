@@ -1298,9 +1298,9 @@ fn plugin_button(s: &mut Session, p: &Value) -> Result<Value> {
         texts: plugin::flatten_texts(&m, &params),
         frame_rate: comp.frame_rate.as_f64(),
     };
-    let (values, message) = match pl.button(&press).map_err(EngineError::Other)? {
-        ButtonAnswer::SetParams { values, message } => (values, message),
-        ButtonAnswer::Done => (json!({}), None),
+    let (values, message, sections) = match pl.button(&press).map_err(EngineError::Other)? {
+        ButtonAnswer::SetParams { values, message, sections } => (values, message, sections),
+        ButtonAnswer::Done => (json!({}), None, Value::Null),
     };
     let refused = |e: String| EngineError::Other(format!("{}: the answer to {label} was not applied: {e}", m.name));
     // Everything is checked before anything is set.
@@ -1325,7 +1325,10 @@ fn plugin_button(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(msg) = message.as_ref().filter(|m| !m.trim().is_empty()) {
         s.toast(msg.clone());
     }
-    Ok(json!({"effect": uid, "param": param, "applied": applied, "message": message}))
+    // Effect Controls' sections to twirl open or closed (interface state, no undo step): only
+    // with an answer that was applied, normalised as Effect Controls reads group paths.
+    let sections: serde_json::Map<String, Value> = plugin::section_states(&m, &sections).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    Ok(json!({"effect": uid, "param": param, "applied": applied, "message": message, "sections": sections}))
 }
 
 fn last(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1430,7 +1433,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Press Effect Button",
             [],
             None,
-            "{layer?, effect?: index|uid|name, param: the button's parameter id} → {effect, param, applied: [ids], message} — presses a button of a plug-in effect (an effect helper's `button` parameter); the values the plug-in answers are set at the current time as one undo step, all or none",
+            "{layer?, effect?: index|uid|name, param: the button's parameter id} → {effect, param, applied: [ids], message, sections: {group path: expanded}} — presses a button of a plug-in effect (an effect helper's `button` parameter); the values the plug-in answers are set at the current time as one undo step, all or none",
             has_layers,
             plugin_button
         ),

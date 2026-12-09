@@ -268,8 +268,12 @@ pub const FEATURE_LAYER_CHANNEL: &str = "layer_channel";
 /// effect's own layer when their layer parameter has no layer chosen.
 pub const FEATURE_LAYER_CHANNEL_SELF: &str = "layer_channel_self";
 
+/// The `hello` feature of an EffectCraft that reads `sections` in the `set_params` answer to a
+/// button ([`Reply::SetParams`]).
+pub const FEATURE_BUTTON_SECTIONS: &str = "button_sections";
+
 /// What this EffectCraft announces in its [`Request::Hello`] (`features`).
-pub const HOST_FEATURES: [&str; 3] = [FEATURE_BUTTON, FEATURE_LAYER_CHANNEL, FEATURE_LAYER_CHANNEL_SELF];
+pub const HOST_FEATURES: [&str; 4] = [FEATURE_BUTTON, FEATURE_LAYER_CHANNEL, FEATURE_LAYER_CHANNEL_SELF, FEATURE_BUTTON_SECTIONS];
 
 /// The feature names in a helper's `hello` (`features`): the strings of an array, at most 64,
 /// each at most 64 bytes; anything else is ignored.
@@ -358,6 +362,12 @@ pub enum Reply {
         ui: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// Answer to [`Request::Button`] only (to an EffectCraft that lists
+        /// [`FEATURE_BUTTON_SECTIONS`]): group path → `true` (expanded) / `false` (collapsed) for
+        /// the effect's parameter sections in Effect Controls. Read leniently: anything that
+        /// doesn't fit is ignored, never the reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<serde_json::Value>,
     },
     /// The request failed (the helper keeps running).
     Error {

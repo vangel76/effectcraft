@@ -208,7 +208,12 @@ impl Server<'_> {
                 };
                 let change = ParamChange { param, instance_key: instance, time, layer_size, values, texts, budget: None };
                 match e.param_changed(&change) {
-                    Ok(v) => self.send(&Reply::SetParams { values: Some(serde_json::Value::Object(v.into_iter().collect())), ui: None, message: None }),
+                    Ok(v) => self.send(&Reply::SetParams {
+                        values: Some(serde_json::Value::Object(v.into_iter().collect())),
+                        ui: None,
+                        message: None,
+                        sections: None,
+                    }),
                     Err(message) => self.send(&Reply::Error { message }),
                 }
             }
@@ -218,7 +223,10 @@ impl Server<'_> {
                 };
                 let press = ButtonPress { param, instance_key: instance, time, layer_size, flat, texts, frame_rate };
                 match e.button(&press) {
-                    Ok(ButtonAnswer::SetParams { values, message }) => self.send(&Reply::SetParams { values: Some(values), ui: None, message }),
+                    Ok(ButtonAnswer::SetParams { values, message, sections }) => {
+                        let sections = (!sections.is_null()).then_some(sections);
+                        self.send(&Reply::SetParams { values: Some(values), ui: None, message, sections })
+                    }
                     Ok(ButtonAnswer::Done) => self.send(&Reply::Done),
                     Err(message) => self.send(&Reply::Error { message }),
                 }

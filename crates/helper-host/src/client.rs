@@ -1154,8 +1154,9 @@ fn press(c: &mut Conn, req: &Request, start: Instant, limit: Duration) -> Result
             return Err(too_late());
         }
         let (op, answer) = match c.recv(left).map_err(late)? {
-            Reply::SetParams { values, message, .. } => {
-                return button_result(asked, ButtonAnswer::SetParams { values: values.unwrap_or(serde_json::Value::Null), message });
+            Reply::SetParams { values, message, sections, .. } => {
+                let (values, sections) = (values.unwrap_or(serde_json::Value::Null), sections.unwrap_or(serde_json::Value::Null));
+                return button_result(asked, ButtonAnswer::SetParams { values, message, sections });
             }
             Reply::Done => return button_result(asked, ButtonAnswer::Done),
             Reply::Error { message } => return Err(ButtonFailure::Refused(message)),

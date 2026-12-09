@@ -406,7 +406,9 @@ effects can be registered.
   parameter (Effect Controls, or `effect.pluginButton {layer, effect, param}`). `ButtonPress {
   param, instance_key, time, layer_size, flat, texts, frame_rate }` carries the values a render
   at the current layer time gets (points in layer pixels). It returns `ButtonAnswer::SetParams {
-  values, message }` (a JSON object of id → value in the units of `param_changed`) or
+  values, message, sections }` (a JSON object of id → value in the units of `param_changed`;
+  `sections` an object of group path → expanded for Effect Controls' parameter sections, or
+  `null`) or
   `ButtonAnswer::Done`. EffectCraft checks the whole answer (`plugin::strict_values`): one unknown
   id, button id or value that doesn't fit and nothing is set; otherwise everything is set at the
   current time as one undo step (keyframes on animated parameters), without reporting it back
