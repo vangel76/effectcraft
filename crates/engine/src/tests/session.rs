@@ -870,3 +870,23 @@ fn reopening_a_project_restores_layer_times_and_current_time() {
     assert_eq!(s3.time(), c.frame_rate.snap_nearest(c.duration - c.frame_duration()));
     assert_eq!(s3.state.times.get(&b).copied(), Some(Tick::ZERO));
 }
+
+/// #4720: `comp.moveTab` (dragging a composition tab) changes the order of the open compositions and
+/// keeps the one shown; a composition that is not open is refused.
+#[test]
+fn moving_a_composition_tab_changes_the_open_order() {
+    use effectcraft_project::ItemId;
+    let mut s = Session::default();
+    let ids: Vec<u64> = ["A", "B", "C"].iter().map(|n| s.execute("comp.new", json!({"name": n})).unwrap()["comp"].as_u64().unwrap()).collect();
+    for id in &ids {
+        s.execute("comp.open", json!({"comp": id})).unwrap();
+    }
+    let shown = s.state.active_comp;
+    let before = s.state.open_comps.clone();
+    s.execute("comp.moveTab", json!({"comp": ids[0], "index": 2})).unwrap();
+    assert_ne!(s.state.open_comps, before, "the order changed");
+    assert_eq!(s.state.open_comps.iter().position(|c| *c == ItemId(ids[0])), Some(2), "the moved composition is where it was dropped");
+    assert_eq!(s.state.active_comp, shown, "the composition shown stays");
+    s.execute("comp.close", json!({"comp": ids[1]})).unwrap();
+    assert!(s.execute("comp.moveTab", json!({"comp": ids[1], "index": 0})).is_err(), "a closed composition has no tab to move");
+}

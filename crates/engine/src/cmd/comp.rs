@@ -163,6 +163,20 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Move an open composition's tab (the Timeline's tabs and the row above the Composition viewer) to `index` among the
+/// open compositions, as dragging the tab does (#4720). An index past the end puts it last.
+fn move_tab(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = comp_id(s, p)?;
+    let index = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("comp.moveTab", "missing `index`: the place among the open compositions, from 0"))?;
+    let Some(from) = s.state.open_comps.iter().position(|c| *c == id) else {
+        return Err(bad("comp.moveTab", "the composition is not open"));
+    };
+    s.state.open_comps.remove(from);
+    let to = usize::try_from(index).unwrap_or(usize::MAX).min(s.state.open_comps.len());
+    s.state.open_comps.insert(to, id);
+    Ok(json!({"comp": id.0, "index": to}))
+}
+
 fn work_area(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let t = s.time();
@@ -310,6 +324,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("comp.trimToWorkArea", "Trim Comp to Work Area", ["Composition"], Some("Cmd+Shift+X"), "{comp?}", has_comp, trim_to_wa),
         cmd!("comp.open", "Open Composition", [], None, "{comp: id|name}", always, open),
         cmd!("comp.close", "Close Composition", [], None, "{comp?}", has_comp, close),
+        cmd!("comp.moveTab", "Move Composition Tab", [], None, "{comp?, index: place among the open compositions, from 0}", has_comp, move_tab),
         cmd!("comp.workArea", "Set Work Area", [], None, "{start?, end?, set?: begin|end (at CTI)}", has_comp, work_area),
         cmd!("comp.setSwitch", "Composition Switch", [], None, "{switch: hideShy|motionBlur|frameBlending|draft3d, value?}", has_comp, comp_switch),
         cmd!("comp.addMarker", "Add Marker", [], ["Cmd+Alt+M", "Num*"], "{time?, comment?}", has_comp, add_marker),
