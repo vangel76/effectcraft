@@ -356,9 +356,10 @@ effects can be registered.
   only how they are drawn: property ids and paths, `flat` and `texts` don't change, and the
   timeline shows the parameters as before. A `text` parameter may add `"browse": "file"` or
   `"folder"`, which puts a "…" button after its field that fills it from the system's file or
-  folder dialog (one undo step, as typing it in is), and for files `"filters": [{"name":
-  "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32 extensions; the
-  dialog offers their extensions together). Both are read leniently: anything else means no
+  folder dialog (one undo step, as typing it in is; one file), and for files `"filters":
+  [{"name": "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32
+  extensions; the dialog offers their extensions together). The web build shows no such button
+  (its picker imports files): type the path there. Both are read leniently: anything else means no
   button or no filter, never a refused manifest, and hosts that don't know them ignore them
   (unknown manifest keys are ignored). `effect.plugins.list` reports them (`browse`, `groups`).
   `button`

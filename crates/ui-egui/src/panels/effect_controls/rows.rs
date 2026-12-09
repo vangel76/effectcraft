@@ -599,24 +599,35 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     // A plug-in's text parameter with a browse button (`browse` in its manifest): "…" after the field.
     let browse = plugin_browse(group, prop);
     let fr = Rect::from_min_size(pos2(vx, cy - 9.0), vec2((r.max.x - vx - if crypto || browse.is_some() { 36.0 } else { 12.0 }).clamp(80.0, 320.0), 18.0));
-    if let Some((kind, exts)) = browse {
+    let bid = egui::Id::unique(("ec-text", uid));
+    // The browse button's place, and whether a pick set the parameter this frame: then the
+    // field's own commit (it loses the keyboard to the button) doesn't set what was typed.
+    let mut browse_rect = None;
+    let mut picked = false;
+    if let Some(b) = browse {
         let br = Rect::from_center_size(pos2(fr.max.x + 14.0, cy), vec2(22.0, 18.0));
+        browse_rect = Some(br);
         let resp = widgets::text_button(ui, br, "…", false, &t, egui::Id::unique(("ec-browse", uid)));
         let name = crate::i18n::tr_args("Browse for {}", &[&prop.name]);
         crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &name);
         let resp = resp.on_hover_text(name.clone());
         app.auto.add_response(&format!("effectControls.prop.{uid}.browse"), &resp, &name);
         if resp.clicked() {
-            let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
-            let picked = match kind {
-                effectcraft_engine::effects::plugin::Browse::File => app.hooks.pick_files.as_ref().map(|pick| pick(&ext_refs).into_iter().next()),
-                effectcraft_engine::effects::plugin::Browse::Folder => app.hooks.pick_folder.as_ref().map(|pick| pick()),
-            };
-            match picked {
-                // One undo step, as typing it in is.
-                Some(Some(path)) => actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path}))),
+            match browse_pick(app, &b, &name, s) {
+                // One undo step, as typing it in is; what was typed and not set yet is dropped.
+                Some(Some(path)) => {
+                    actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path})));
+                    ui.data_mut(|d| d.remove::<String>(bid));
+                    picked = true;
+                }
                 Some(None) => {}
-                None => app.ui.status = crate::i18n::tr("No file dialog is available here: type the path into the field").to_string(),
+                None => {
+                    app.ui.status = crate::i18n::tr(match b.kind {
+                        effectcraft_engine::effects::plugin::Browse::File => "No file dialog is available here: type the path into the field",
+                        effectcraft_engine::effects::plugin::Browse::Folder => "No folder dialog is available here: type the path into the field",
+                    })
+                    .to_string()
+                }
             }
         }
     }
@@ -631,7 +642,6 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
         }
         app.auto.add(&format!("effectControls.prop.{uid}.eyedropper"), er, &prop.name);
     }
-    let bid = egui::Id::unique(("ec-text", uid));
     let mut buf: String = ui.data(|d| d.get_temp(bid)).unwrap_or_else(|| s.to_owned());
     let resp = widgets::text_field(ui, fr, &mut buf, "", &t);
     // Cut off by a narrow panel (a long Selection): the whole text on hover.
@@ -640,8 +650,10 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     // The field has no visible hint: give the screen reader the parameter's name.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
+    // (the keyboard went to the browse button: its pick, not the typing, sets the parameter)
+    let to_browse = browse_rect.is_some_and(|br| ui.rect_contains_pointer(br));
     if resp.lost_focus() {
-        if buf != *s && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if buf != *s && !picked && !to_browse && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
         }
         ui.data_mut(|d| d.remove::<String>(bid));
@@ -650,22 +662,59 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     }
 }
 
-/// What a plug-in's text parameter browses for (`browse` in its manifest) and the file
-/// extensions offered (its `filters`, all together; empty: any file). `None` for other parameters.
-fn plugin_browse(group: &PropGroup, prop: &Property) -> Option<(effectcraft_engine::effects::plugin::Browse, Vec<String>)> {
+/// A plug-in text parameter's browse button (`browse` / `filters` in its manifest).
+struct BrowseButton {
+    kind: effectcraft_engine::effects::plugin::Browse,
+    /// The filters' names, for the dialog (empty: none).
+    label: String,
+    /// The filters' extensions together (empty: any file).
+    exts: Vec<String>,
+}
+
+/// The browse button of a plug-in's text parameter; `None` for other parameters, and in the
+/// browser, whose file picker imports what it picks instead of handing back a path.
+fn plugin_browse(group: &PropGroup, prop: &Property) -> Option<BrowseButton> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
     let GroupKind::Effect { effect } = &group.kind else { return None };
     let pl = effectcraft_engine::effects::plugin::plugin(effect)?;
     let q = pl.manifest().params.iter().find(|q| q.id == prop.match_id)?;
     let kind = q.kind.browse()?;
+    let filters = q.kind.file_filters();
+    let label = filters.iter().map(|f| f.name.as_str()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
     let mut exts: Vec<String> = vec![];
-    for f in q.kind.file_filters() {
-        for e in f.extensions {
-            if !exts.contains(&e) {
-                exts.push(e);
-            }
+    for e in filters.into_iter().flat_map(|f| f.extensions) {
+        if !exts.contains(&e) {
+            exts.push(e);
         }
     }
-    Some((kind, exts))
+    Some(BrowseButton { kind, label, exts })
+}
+
+/// Show the host's dialog for browse button `b` (titled `prompt`, starting at `current`): the
+/// host's single-file / folder dialog where it has one, else its file or folder picker (the first
+/// file when it hands back several). `None`: no dialog here; `Some(None)`: cancelled.
+fn browse_pick(app: &EffectcraftApp, b: &BrowseButton, prompt: &str, current: &str) -> Option<Option<String>> {
+    use crate::hooks::FileDialog;
+    use effectcraft_engine::effects::plugin::Browse;
+    let start = current.trim().to_string();
+    if let Some(pick) = app.hooks.pick_file_dialog.as_ref() {
+        let dialog = match b.kind {
+            Browse::File => {
+                FileDialog::Script { label: b.label.clone(), exts: b.exts.clone(), any: b.exts.is_empty(), many: false, prompt: prompt.to_string(), start }
+            }
+            Browse::Folder => FileDialog::ScriptFolder { prompt: prompt.to_string(), start },
+        };
+        return Some(pick(dialog).into_iter().next());
+    }
+    match b.kind {
+        Browse::File => {
+            let exts: Vec<&str> = b.exts.iter().map(String::as_str).collect();
+            app.hooks.pick_files.as_ref().map(|pick| pick(&exts).into_iter().next())
+        }
+        Browse::Folder => app.hooks.pick_folder.as_ref().map(|pick| pick()),
+    }
 }
 
 fn value_gradient(app: &mut EffectcraftApp, cx: &PropCx, value: &Value) {
