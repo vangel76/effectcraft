@@ -457,6 +457,16 @@ impl EffectcraftApp {
                         self.ui.status = error;
                     }
                 }
+                // A comp tab dragged to another place among the tabs (#4720). `index` counts the tabs shown, which are
+                // the open comps that still are comps: it becomes the place in front of the tab now at `index`.
+                DockEvent::DocumentMoved { panel: PanelKind::Timeline, document, index, .. } => {
+                    let shown: Vec<u64> = self.tab_docs().into_iter().map(|doc| doc.id).filter(|id| *id != document).collect();
+                    let open: Vec<u64> = self.session.state.open_comps.iter().map(|c| c.0).filter(|id| *id != document).collect();
+                    let to = shown.get(index).and_then(|next| open.iter().position(|id| id == next)).unwrap_or(open.len());
+                    if let Err(error) = crate::menus::invoke(self, &ctx, "comp.moveTab", json!({"comp": document, "index": to})) {
+                        self.ui.status = error;
+                    }
+                }
                 _ => {}
             }
         }
