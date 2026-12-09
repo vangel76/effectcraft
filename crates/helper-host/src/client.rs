@@ -243,6 +243,46 @@ enum Failure {
     Broken(String),
 }
 
+/// The callbacks answered with an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImageKind {
+    InputAt,
+    LayerInput,
+    LayerChannel,
+}
+
+/// One image question of a render: its kind, parameter (empty for `input_at`) and time (the
+/// bits of the `f64`, so only the very same time matches).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ImageQuestion {
+    kind: ImageKind,
+    param: String,
+    time: u64,
+}
+
+/// The most image answers one render remembers. A helper asking more distinct questions than
+/// this still gets every answer, newly made.
+const MAX_ANSWERED: usize = 16;
+
+/// The image answers one render gave ([`Helper::converse`]), at most [`MAX_ANSWERED`].
+#[derive(Default)]
+struct Answered {
+    list: Vec<(ImageQuestion, Option<ImageRef>)>,
+}
+
+impl Answered {
+    /// The answer given to `q` before: `Some(None)` when it was "no image".
+    fn get(&self, q: &ImageQuestion) -> Option<Option<ImageRef>> {
+        self.list.iter().find(|(k, _)| k == q).map(|(_, v)| *v)
+    }
+
+    fn put(&mut self, q: ImageQuestion, answer: Option<ImageRef>) {
+        if self.list.len() < MAX_ANSWERED {
+            self.list.push((q, answer));
+        }
+    }
+}
+
 /// Whose turn it is to talk to one process: one thread at a time, re-entered by that thread for
 /// nested renders.
 #[derive(Default)]
@@ -998,6 +1038,10 @@ impl Helper {
 
     fn converse(&self, slot: &Slot, req: Request, frame: &mut PluginFrame, at: &ImageRef, host: &dyn PluginHost, started: u64) -> Result<(), Failure> {
         let mut next = req;
+        // The image answers of this render: the same question asked again is answered with the
+        // image already in the exchange file. They stay there until this render ends (nested
+        // renders stack above them and free only their own), so this lives as long as they do.
+        let mut answered = Answered::default();
         loop {
             let reply = self.with_running(slot, started, |c| c.call(&next, render_timeout()))?;
             next = match reply {
@@ -1005,9 +1049,18 @@ impl Helper {
                 Reply::Error { message } => return Err(Failure::Refused(message)),
                 // Host callbacks run without holding the process, so they may render through
                 // this helper again (on this thread: the turn is re-entered).
-                Reply::InputAt { time } => self.send_image(slot, host.input_at(time), started)?,
-                Reply::LayerInput { param, time } => self.send_image(slot, host.layer_input(&param, time), started)?,
-                Reply::LayerChannel { param, time } => self.send_image(slot, host.layer_channel(&param, time), started)?,
+                Reply::InputAt { time } => {
+                    let key = ImageQuestion { kind: ImageKind::InputAt, param: String::new(), time: time.to_bits() };
+                    self.answer_image(slot, &mut answered, key, |_| host.input_at(time), started)?
+                }
+                Reply::LayerInput { param, time } => {
+                    let key = ImageQuestion { kind: ImageKind::LayerInput, param, time: time.to_bits() };
+                    self.answer_image(slot, &mut answered, key, |p| host.layer_input(p, time), started)?
+                }
+                Reply::LayerChannel { param, time } => {
+                    let key = ImageQuestion { kind: ImageKind::LayerChannel, param, time: time.to_bits() };
+                    self.answer_image(slot, &mut answered, key, |p| host.layer_channel(p, time), started)?
+                }
                 Reply::ParamsAt { time } => Request::Params { values: host.params_at(time) },
                 Reply::LayerMasks { param, time } => Request::Masks { masks: host.layer_masks(&param, time).map(bounded_masks) },
                 other => return Err(Failure::Broken(format!("unexpected reply during a render: {other:?}"))),
@@ -1015,22 +1068,45 @@ impl Helper {
         }
     }
 
-    /// Put a callback's image in the exchange file and make the answer. The helper is waiting
-    /// for one, so an image that can't be passed on is answered with none (failing here would
-    /// leave it waiting, out of step with the next request).
-    fn send_image(&self, slot: &Slot, img: Option<PluginImage>, started: u64) -> Result<Request, Failure> {
+    /// Answer an image question: from `answered` when this render already answered it, else
+    /// with what `make` (given the question's parameter) returns, written to the exchange file
+    /// and remembered.
+    fn answer_image(
+        &self,
+        slot: &Slot,
+        answered: &mut Answered,
+        key: ImageQuestion,
+        make: impl FnOnce(&str) -> Option<PluginImage>,
+        started: u64,
+    ) -> Result<Request, Failure> {
+        if let Some(image) = answered.get(&key) {
+            return Ok(Request::Image { image });
+        }
+        let img = make(&key.param);
+        let (answer, stored) = self.send_image(slot, img, started)?;
+        if stored && let Request::Image { image } = &answer {
+            answered.put(key, *image);
+        }
+        Ok(answer)
+    }
+
+    /// Put a callback's image in the exchange file and make the answer, and whether it can be
+    /// given again (false when writing failed). The helper is waiting for one, so an image that
+    /// can't be passed on is answered with none (failing here would leave it waiting, out of step
+    /// with the next request).
+    fn send_image(&self, slot: &Slot, img: Option<PluginImage>, started: u64) -> Result<(Request, bool), Failure> {
         let Some(img) = img.filter(|i| u64::from(i.width).saturating_mul(u64::from(i.height)) == i.pixels.len() as u64) else {
-            return Ok(Request::Image { image: None });
+            return Ok((Request::Image { image: None }, true));
         };
         self.with_running(slot, started, |c| {
             let base = c.top;
             let written = c.alloc(img.width, img.height, img.origin, img.scale).and_then(|at| c.exchange.write(&at, &img.pixels).map(|()| at));
             Ok(match written {
-                Ok(at) => Request::Image { image: Some(at) },
+                Ok(at) => (Request::Image { image: Some(at) }, true),
                 Err(e) => {
                     log::warn!("helper {}: {e}", self.program.display());
                     c.top = base;
-                    Request::Image { image: None }
+                    (Request::Image { image: None }, false)
                 }
             })
         })
@@ -1155,6 +1231,12 @@ impl EffectPlugin for HelperEffect {
 
     fn source(&self) -> String {
         format!("helper: {}", self.helper.program.display())
+    }
+
+    /// The result is read into the frame only once the helper answered `done`, and only after
+    /// checking the exchange file holds all of it ([`Exchange::read_into`]).
+    fn keeps_frame_on_error(&self) -> bool {
+        true
     }
 
     fn padding(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance_key: u64) -> u32 {

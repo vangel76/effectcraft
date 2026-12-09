@@ -200,14 +200,18 @@ impl EffectHost for FxHost<'_, '_, '_> {
         Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }
 
-    fn layer_channel_at(&self, id: u64, comp_time: f64, group: &str) -> Option<LayerPixels> {
+    fn layer_channel_at(&self, id: u64, comp_time: f64, group: &str) -> Option<effectcraft_effects::LayerChannel> {
         let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
         if !comp_time.is_finite() {
             return None;
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
-        // In layer space; moved into its effect space as `layer_at` moves its pixels.
-        Some(self.pixels(other, self.r.layer_channel(&ctx, other, group)?, true))
+        let (aux, scale) = self.r.layer_channel_planes(&ctx, other, group)?;
+        // In layer space at offset 0; moved into its effect space as `layer_at` moves its pixels
+        // (`pixels` rebases them by the effect bounds' origin).
+        let (size, origin) = self.ctx.effect_bounds(other);
+        let offset = [origin[0] * scale, origin[1] * scale];
+        Some(effectcraft_effects::LayerChannel { aux, group: group.to_string(), offset, scale, size })
     }
 }
 
