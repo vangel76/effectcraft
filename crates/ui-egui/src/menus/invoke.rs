@@ -220,6 +220,19 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
+    let r = invoke_command(app, ctx, id, params);
+    // A plug-in button's answer may twirl the effect's parameter sections open or closed, whoever
+    // pressed it (Effect Controls, the control channel, an agent).
+    if id == "effect.pluginButton"
+        && let Ok(v) = &r
+        && let Some(fx) = v.get("effect").and_then(Value::as_u64)
+    {
+        crate::panels::effect_controls::apply_button_sections(app, fx, &v["sections"]);
+    }
+    r
+}
+
+fn invoke_command(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
     #[cfg(not(target_arch = "wasm32"))]
     if id == crate::agents::SETTINGS_COMMAND {

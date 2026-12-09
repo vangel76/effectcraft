@@ -209,9 +209,11 @@ file and fills the effect's sliders from it. It does so only when EffectCraft's 
     expanded, `false` collapsed in Effect Controls. Every section with that path is set (a path
     that comes back later in the manifest is a section of its own). It is interface state, not
     part of the undo step, and applies only when the values were applied. Read leniently: an
-    entry that isn't a bool, a path the manifest has no section for or longer than 256 bytes, and
-    entries past 256 are ignored, never the reply. `effect.pluginButton` returns the states it
-    accepted as `sections: {path: expanded}`; without a display they are only reported.
+    entry that isn't a bool and a path the manifest has no section for or longer than 256 bytes
+    are ignored, never the reply; of more than 256 entries, the first 256 by path (in
+    alphabetical order) are read. `effect.pluginButton` returns the states it accepted as
+    `sections: {path: expanded}`, and the window applies them however the button was pressed
+    (Effect Controls, the control channel, an agent); without a window they are only reported.
   - `{"op":"done"}`: nothing to set.
   - `{"op":"error","message":"…"}`: shown to the user; nothing is set.
 
